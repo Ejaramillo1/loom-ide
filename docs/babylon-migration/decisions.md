@@ -105,3 +105,19 @@ Colors supplement the existing state text; they do not replace it.
 - Loom-as-judge driving the Babylon scene directly.
 - Godot stays archived as a discarded alternative.
 - New 3D environments/HDRIs; the retained CSS preferences do not authorize them.
+
+## 12 — Optional Sombrero Galaxy background (18 November 2026)
+
+The user's Hubble photograph is exposed through the existing View background
+menu as **Background: Sombrero Galaxy**. It is an Overview-only host CSS image,
+not a Babylon texture, environment or new renderer theme. Existing atmosphere
+preferences remain available and keep their saved values; selection is restored
+on startup. The photograph was previously placed on `body`, behind the opaque
+scene, so it could not be seen.
+
+Reuse the bundled 3000 × 1681, 539,335-byte JPEG. Preserve the full-resolution
+source outside the repository. Dark and White use separate veils, with opaque
+reading surfaces for header, conversation, Attention and state text. Asset credit
+and provenance are recorded in `public/backgrounds/README.md`. The spatial smoke
+checks the real menu, bundled image dimensions/size, persistence, both themes
+and isolation from the editor background.

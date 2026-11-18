@@ -138,6 +138,28 @@ try {
   }
   reports.push({name,...metrics,chatGrowth,chatToggle:{initiallyOpen,closed}});
  }
+ // The galaxy belongs to the host scene: selecting it must survive a reload,
+ // retain opaque reading surfaces and stay out of other workspace modes.
+ await command('Emulation.setDeviceMetricsOverride',{width:1366,height:768,deviceScaleFactor:1,mobile:false});
+ await command('Page.navigate',{url:base});
+ await waitFor(`document.querySelectorAll('.app-menu-trigger').length>=3`);
+ await evaluate(`document.querySelector('.application-controls').open=true;document.querySelectorAll('.app-menu-trigger')[2].click();[...document.querySelectorAll('.app-menu-panel button')].find(b=>b.textContent==='Background: Sombrero Galaxy').click();document.querySelector('.application-controls').open=false`);
+ assert.equal(await evaluate(`document.documentElement.dataset.background`),'sombrero');
+ const galaxy = await evaluate(`(async()=>{const response=await fetch('/backgrounds/sombrero-galaxy.jpg');if(!response.ok)throw new Error('Galaxy asset unavailable');const blob=await response.blob(),image=await createImageBitmap(blob);const result={width:image.width,height:image.height,bytes:blob.size};image.close();return result;})()`);
+ assert.equal(galaxy.width,3000);
+ assert.equal(galaxy.height,1681);
+ assert.ok(galaxy.bytes<1024*1024,'full-resolution source was bundled instead of the shipping copy');
+ await command('Page.navigate',{url:base});
+ await waitFor(`document.documentElement.dataset.background==='sombrero' && document.getElementById('spatial-frame').contentDocument?.querySelector('#bench-loading')?.hidden`);
+ for(const theme of ['dark','white']) {
+  if(theme==='white') await evaluate(`document.querySelector('.application-controls').open=true;document.querySelectorAll('.app-menu-trigger')[2].click();[...document.querySelectorAll('.app-menu-panel button')].find(b=>b.textContent==='White').click();document.querySelector('.application-controls').open=false`);
+  assert.ok(await evaluate(`getComputedStyle(document.querySelector('.scene')).backgroundImage.includes('sombrero-galaxy.jpg')`),'scene still covers the galaxy');
+  assert.ok(await evaluate(`['chat-panel','attention-panel','spatial-state-caption'].every(id=>getComputedStyle(document.getElementById(id)).backgroundColor.startsWith('rgb('))`),'galaxy reading surfaces are translucent');
+  await command('Page.captureScreenshot',{format:'png',captureBeyondViewport:false}).then(r=>writeFile(`${output}/sombrero-${theme}.png`,Buffer.from(r.data,'base64')));
+ }
+ await navigateMode('code');
+ assert.ok(await evaluate(`!getComputedStyle(document.querySelector('.scene')).backgroundImage.includes('sombrero-galaxy.jpg')`),'galaxy leaks into the editor backdrop');
+ await navigateMode('spatial');
  // Exercise real local Work creation in this disposable profile, not seeded production data.
  await navigateMode('work');
  await evaluate(`document.getElementById('new-work-input').value='Ephemeral browser layout verification';document.getElementById('new-work-form').requestSubmit()`);
@@ -147,6 +169,6 @@ try {
  assert.ok(await evaluate(`document.documentElement.scrollWidth<=innerWidth`), 'selected work makes the header overflow');
  await verifySphereStates(harness, output);
  assert.equal(errors.length,0,'unexpected browser exceptions');
- await writeFile(`${output}/browser-results.json`,JSON.stringify({base,network:'Loom HTTP calls blocked: disposable offline UI test; no live turns',reports,dynamicWorkHeader:true,qualityAndRecovery:true,exceptions:errors},null,2)+'\n');
+ await writeFile(`${output}/browser-results.json`,JSON.stringify({base,network:'Loom HTTP calls blocked: disposable offline UI test; no live turns',reports,galaxy:{...galaxy,persisted:true,themes:['dark','white'],overviewOnly:true},dynamicWorkHeader:true,qualityAndRecovery:true,exceptions:errors},null,2)+'\n');
  console.log(JSON.stringify({passed:true,viewports:reports.map(r=>r.name),exceptions:errors.length},null,2));
  } finally { await harness.close(); }

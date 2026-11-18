@@ -5433,18 +5433,18 @@ function setQualityTier(tier: "High" | "Balanced" | "Low") {
   frame?.contentWindow?.postMessage({ type: "loom-quality", tier }, location.origin);
 }
 
-/** The bench scene background (charcoal/dusk/moss/night), persisted and pushed
-    to the player over the spatial bridge so the skybox follows the Settings
-    choice. The IDs are validated again in the spatial player. */
+/** Host CSS atmosphere; the transparent player keeps rendering only the sphere. */
 const BACKGROUND_KEY = "loom-ide-tauri:background";
 const BACKGROUNDS: { id: string; label: string }[] = [
   { id: "charcoal", label: "Charcoal" },
   { id: "dusk", label: "Dusk" },
   { id: "moss", label: "Moss" },
   { id: "night", label: "Night sky" },
+  { id: "sombrero", label: "Sombrero Galaxy" },
 ];
 let backgroundId: string = localStorage.getItem(BACKGROUND_KEY) ?? "charcoal";
 if (!BACKGROUNDS.some((b) => b.id === backgroundId)) backgroundId = "charcoal";
+document.documentElement.dataset.background = backgroundId;
 
 function setBackground(id: string) {
   if (!BACKGROUNDS.some((b) => b.id === id)) return;
@@ -8002,9 +8002,7 @@ function initAppMenu() {
         { label: "Quality: Low", radio: true, checked: () => qualityTier === "Low",
           run: () => setQualityTier("Low") },
         "separator",
-        // Scene background (selectable skybox): three procedural gradients and
-        // one imported CC0 HDRI. The choice persists and reaches the player
-        // over the spatial bridge; the Babylon atmosphere changes tone.
+        // Backgrounds remain host CSS, independent of the sphere's Loom state.
         ...BACKGROUNDS.map((background) => ({
           label: `Background: ${background.label}`,
           radio: true,
@@ -8019,7 +8017,6 @@ function initAppMenu() {
           run: () => {
             layerOn[layer.id] = !layerOn[layer.id];
             applyLayerClasses();
-  document.documentElement.dataset.background = backgroundId;
             saveLayers();
           },
         })),

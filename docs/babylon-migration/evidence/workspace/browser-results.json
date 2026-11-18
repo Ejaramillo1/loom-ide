@@ -1,5 +1,5 @@
 {
-  "base": "http://127.0.0.1:46259",
+  "base": "http://127.0.0.1:45811",
   "network": "Loom HTTP calls blocked: disposable offline UI test; no live turns",
   "reports": [
     {
@@ -447,6 +447,17 @@
       }
     }
   ],
+  "galaxy": {
+    "width": 3000,
+    "height": 1681,
+    "bytes": 539335,
+    "persisted": true,
+    "themes": [
+      "dark",
+      "white"
+    ],
+    "overviewOnly": true
+  },
   "dynamicWorkHeader": true,
   "qualityAndRecovery": true,
   "exceptions": []

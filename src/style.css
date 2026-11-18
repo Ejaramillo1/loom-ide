@@ -71,9 +71,6 @@ body {
   margin: 0;
   overflow: hidden;
   background: var(--bg);
-  background-image: url("/backgrounds/sombrero-galaxy.jpg");
-  background-size: cover;
-  background-position: center;
 }
 
 h2 {
@@ -4077,6 +4074,19 @@ body.right-hidden .scene[data-mode="spatial"] .right-col {
 :root[data-background="dusk"] .scene[data-mode="spatial"] { background: radial-gradient(ellipse at 28% 12%, rgb(160 120 130 / .18), transparent 65%), var(--bg); }
 :root[data-background="moss"] .scene[data-mode="spatial"] { background: radial-gradient(ellipse at 28% 12%, rgb(120 145 125 / .18), transparent 65%), var(--bg); }
 :root[data-background="night"] .scene[data-mode="spatial"] { background: radial-gradient(ellipse at 28% 12%, rgb(100 110 155 / .18), transparent 65%), var(--bg); }
+:root[data-background="sombrero"] .scene[data-mode="spatial"] {
+  --galaxy-veil: .48;
+  background: linear-gradient(rgb(var(--theme-deep-rgb) / var(--galaxy-veil)), rgb(var(--theme-deep-rgb) / var(--galaxy-veil))), url("/backgrounds/sombrero-galaxy.jpg") center / cover no-repeat, var(--bg);
+}
+:root[data-theme="white"][data-background="sombrero"] .scene[data-mode="spatial"] { --galaxy-veil: .86; }
+:root[data-background="sombrero"] .scene[data-mode="spatial"] .topbar { background: var(--bg); }
+:root[data-background="sombrero"] .scene[data-mode="spatial"] :is(.chat-panel, .attention-panel) { background: var(--reading); }
+:root[data-background="sombrero"] .scene[data-mode="spatial"] .spatial-state-caption {
+  align-self: center;
+  padding: 4px 12px;
+  border-radius: var(--radius-control);
+  background: var(--reading);
+}
 
 #overview-sphere { cursor: pointer; --sphere-tint: #8b66bf; background: radial-gradient(circle at 32% 28%, #f8eee6, var(--sphere-tint)); border-color: var(--sphere-tint); }
 #overview-sphere[data-state="error"] { --sphere-tint: #c34e51; }
