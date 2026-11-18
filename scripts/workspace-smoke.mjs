@@ -18,7 +18,7 @@ try {
  await command('Network.enable');
  await command('Network.setBlockedURLs', {urls:['*/api/loom/*']});
  await command('Page.enable');
- await command('Page.addScriptToEvaluateOnNewDocument',{source:`if (window === window.top && location.origin === '${base}') { localStorage.setItem('loom:appearance', 'dark'); localStorage.removeItem('loom-ide-tauri:chat-draft'); }`});
+ await command('Page.addScriptToEvaluateOnNewDocument',{source:`if (window === window.top && location.origin === '${base}') { localStorage.setItem('loom:appearance', 'dark'); localStorage.removeItem('loom-ide-tauri:chat-draft'); if (!localStorage.getItem('loom-ide-tauri:background')) localStorage.setItem('loom-ide-tauri:background','moss'); }`});
  const reports=[];
  for(const [name,width,height] of [['desktop-dark',1366,650],['reference-light',1671,941],['tablet',900,720],['mobile',390,740]]){
   await command('Emulation.setDeviceMetricsOverride',{width,height,deviceScaleFactor:1,mobile:false});
@@ -30,6 +30,8 @@ try {
   await waitFor(`document.getElementById('chat-panel').checkVisibility()`);
   if(name==='reference-light')await evaluate(`document.querySelector('.application-controls').open=true;document.querySelectorAll('.app-menu-trigger')[2].click(); [...document.querySelectorAll('.app-menu-panel button')].find(b=>b.textContent==='White')?.click();document.querySelector('.application-controls').open=false`);
   await new Promise(r=>setTimeout(r,1200));
+  assert.equal(await evaluate(`document.documentElement.dataset.background`),'moss','saved atmosphere changed on startup');
+  assert.ok(await evaluate(`getComputedStyle(document.querySelector('.scene')).backgroundImage.includes('sombrero-galaxy.jpg')`),'saved Moss atmosphere still covers the photograph');
   const metrics=await evaluate(`(()=>{
     const rect=id=>{const e=document.getElementById(id),r=e.getBoundingClientRect();return {x:r.x,y:r.y,w:r.width,h:r.height,hidden:!e.checkVisibility()};};
     return {width:innerWidth,height:innerHeight,bodyWidth:document.documentElement.scrollWidth, chatParent:document.getElementById('chat-panel').parentElement.id,
@@ -169,6 +171,6 @@ try {
  assert.ok(await evaluate(`document.documentElement.scrollWidth<=innerWidth`), 'selected work makes the header overflow');
  await verifySphereStates(harness, output);
  assert.equal(errors.length,0,'unexpected browser exceptions');
- await writeFile(`${output}/browser-results.json`,JSON.stringify({base,network:'Loom HTTP calls blocked: disposable offline UI test; no live turns',reports,galaxy:{...galaxy,persisted:true,themes:['dark','white'],overviewOnly:true},dynamicWorkHeader:true,qualityAndRecovery:true,exceptions:errors},null,2)+'\n');
+ await writeFile(`${output}/browser-results.json`,JSON.stringify({base,network:'Loom HTTP calls blocked: disposable offline UI test; no live turns',reports,galaxy:{...galaxy,persisted:true,savedMossVisible:true,themes:['dark','white'],overviewOnly:true},dynamicWorkHeader:true,qualityAndRecovery:true,exceptions:errors},null,2)+'\n');
  console.log(JSON.stringify({passed:true,viewports:reports.map(r=>r.name),exceptions:errors.length},null,2));
  } finally { await harness.close(); }

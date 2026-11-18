@@ -5442,8 +5442,8 @@ const BACKGROUNDS: { id: string; label: string }[] = [
   { id: "night", label: "Night sky" },
   { id: "sombrero", label: "Sombrero Galaxy" },
 ];
-let backgroundId: string = localStorage.getItem(BACKGROUND_KEY) ?? "charcoal";
-if (!BACKGROUNDS.some((b) => b.id === backgroundId)) backgroundId = "charcoal";
+let backgroundId: string = localStorage.getItem(BACKGROUND_KEY) ?? "sombrero";
+if (!BACKGROUNDS.some((b) => b.id === backgroundId)) backgroundId = "sombrero";
 document.documentElement.dataset.background = backgroundId;
 
 function setBackground(id: string) {

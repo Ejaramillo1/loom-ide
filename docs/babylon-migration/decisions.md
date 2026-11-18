@@ -121,3 +121,10 @@ reading surfaces for header, conversation, Attention and state text. Asset credi
 and provenance are recorded in `public/backgrounds/README.md`. The spatial smoke
 checks the real menu, bundled image dimensions/size, persistence, both themes
 and isolation from the editor background.
+
+Follow-up: the image is the shared Overview backdrop underneath every retained
+atmosphere tint. The running development profile had Moss saved, which the
+first implementation left opaque. Saved tint IDs remain unchanged; they now
+change only the radial tint rather than replacing the photograph. Fresh or
+invalid preferences default to Sombrero Galaxy. This supersedes the initial
+opt-in presentation above.

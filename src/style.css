@@ -3885,7 +3885,9 @@ body.resizing {
 .knowledge-canvas-card[data-kind="amber"] { border-top: 3px solid var(--theme-amber); }
 /* Overview keeps its conversation in the right column, toggled from the header. */
 .scene[data-mode="spatial"] {
-  background: radial-gradient(ellipse at 27% 12%, rgb(var(--theme-purple-rgb) / .12), transparent 65%), var(--bg);
+  --galaxy-veil: .48;
+  --atmosphere-tint: rgb(var(--theme-purple-rgb) / .12);
+  background: radial-gradient(ellipse at 27% 12%, var(--atmosphere-tint), transparent 65%), linear-gradient(rgb(var(--theme-deep-rgb) / var(--galaxy-veil)), rgb(var(--theme-deep-rgb) / var(--galaxy-veil))), url("/backgrounds/sombrero-galaxy.jpg") center / cover no-repeat, var(--bg);
 }
 .scene[data-mode="spatial"] .topbar { background: transparent; border-bottom-color: transparent; }
 .scene[data-mode="spatial"] .main,
@@ -4071,17 +4073,14 @@ body.right-hidden .scene[data-mode="spatial"] .right-col {
 .orbital-nav button:nth-child(4) { left: 50%; top: 97%; }
 .orbital-nav button:nth-child(5) { left: 16%; top: 73%; }
 .orbital-nav button:nth-child(6) { left: 15%; top: 32%; }
-:root[data-background="dusk"] .scene[data-mode="spatial"] { background: radial-gradient(ellipse at 28% 12%, rgb(160 120 130 / .18), transparent 65%), var(--bg); }
-:root[data-background="moss"] .scene[data-mode="spatial"] { background: radial-gradient(ellipse at 28% 12%, rgb(120 145 125 / .18), transparent 65%), var(--bg); }
-:root[data-background="night"] .scene[data-mode="spatial"] { background: radial-gradient(ellipse at 28% 12%, rgb(100 110 155 / .18), transparent 65%), var(--bg); }
-:root[data-background="sombrero"] .scene[data-mode="spatial"] {
-  --galaxy-veil: .48;
-  background: linear-gradient(rgb(var(--theme-deep-rgb) / var(--galaxy-veil)), rgb(var(--theme-deep-rgb) / var(--galaxy-veil))), url("/backgrounds/sombrero-galaxy.jpg") center / cover no-repeat, var(--bg);
-}
-:root[data-theme="white"][data-background="sombrero"] .scene[data-mode="spatial"] { --galaxy-veil: .86; }
-:root[data-background="sombrero"] .scene[data-mode="spatial"] .topbar { background: var(--bg); }
-:root[data-background="sombrero"] .scene[data-mode="spatial"] :is(.chat-panel, .attention-panel) { background: var(--reading); }
-:root[data-background="sombrero"] .scene[data-mode="spatial"] .spatial-state-caption {
+:root[data-background="dusk"] .scene[data-mode="spatial"] { --atmosphere-tint: rgb(160 120 130 / .18); }
+:root[data-background="moss"] .scene[data-mode="spatial"] { --atmosphere-tint: rgb(120 145 125 / .18); }
+:root[data-background="night"] .scene[data-mode="spatial"] { --atmosphere-tint: rgb(100 110 155 / .18); }
+:root[data-background="sombrero"] .scene[data-mode="spatial"] { --atmosphere-tint: transparent; }
+:root[data-theme="white"] .scene[data-mode="spatial"] { --galaxy-veil: .86; }
+.scene[data-mode="spatial"] .topbar { background: var(--bg); }
+.scene[data-mode="spatial"] :is(.chat-panel, .attention-panel) { background: var(--reading); }
+.scene[data-mode="spatial"] .spatial-state-caption {
   align-self: center;
   padding: 4px 12px;
   border-radius: var(--radius-control);

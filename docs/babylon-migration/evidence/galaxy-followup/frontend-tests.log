@@ -1,0 +1,18 @@
+$ npm test -- --run
+
+> loom-ide-tauri@0.0.0 test
+> vitest run --run
+
+
+ RUN  v5.1.0 /home/ed/loom-ide-tauri
+
+
+ Test Files  17 passed (17)
+      Tests  149 passed (149)
+   Start at  08:34:07
+   Duration  2.48s (import 57%, tests 29%, transform 10%, worker 5%)
+
+    Isolate  17 workers spawned · ~214ms startup each (spawn + environment, per file)
+             at least ~998ms faster with isolate: false — reuses workers across files instead of one per file
+
+EXIT_CODE=0

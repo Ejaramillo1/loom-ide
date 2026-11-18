@@ -3,6 +3,19 @@ import { transformWithOxc } from "vite";
 import source from "./main.ts?raw";
 import indexHtml from "../index.html?raw";
 
+it("shows the photo by default while retaining a saved atmosphere", async () => {
+  const backgroundCode = source.slice(source.indexOf('const BACKGROUND_KEY ='), source.indexOf('function handlePatternEvent('));
+  const { code } = await transformWithOxc(`function install() { ${backgroundCode} return backgroundId; }`, "background-startup.ts");
+  for (const [saved, expected] of [[null, "sombrero"], ["invalid", "sombrero"], ["moss", "moss"]]) {
+    const document = { documentElement: { dataset: {} as Record<string, string> } };
+    const selected = new Function("localStorage", "document", "notifySpatialBackground", code + "return install();")(
+      { getItem: () => saved }, document, vi.fn(),
+    );
+    expect(selected).toBe(expected);
+    expect(document.documentElement.dataset.background).toBe(expected);
+  }
+});
+
 // Exercise the existing imperative pane/router code without booting integrations or a browser.
 async function shell(width: number) {
   const paneCode = source.slice(source.indexOf("let rightTab: RightTab"), source.indexOf("// Agents view —"));
