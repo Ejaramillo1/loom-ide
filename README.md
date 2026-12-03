@@ -4,7 +4,7 @@ Loom IDE is a Tauri desktop app for working with Loom agents. Start with an inte
 
 ![Loom IDE overview with the central sphere, workspace shortcuts, and Conversation open](docs/screenshots/loom-ide-overview.webp)
 
-*Browser preview from GitHub `main` at `5c78a91`, with the default Sombrero Galaxy background and Loom offline.*
+*Browser preview at 1600 × 900 from [the seven-shortcut workbench build](https://github.com/Ejaramillo1/loom-ide/commit/5290de68666f15ac71f98ca2708c25f146d437a4). Loom is offline.*
 
 ## Run it
 
@@ -46,7 +46,7 @@ The desktop shell uses vanilla TypeScript and CSS in [src/](src/) and Rust comma
 
 ![The Work view in a fresh Loom IDE workspace, with the form to create the first work item](docs/screenshots/loom-ide-work.webp)
 
-*Offline browser preview of the Work view before the first work item is created.*
+*The same browser harness, in a fresh workspace before the first work item is created.*
 
 ## The sphere and the spatial view
 
@@ -56,7 +56,7 @@ The earlier [Unity project](unity-memory-palace/README.md) is retained for refer
 
 ## Collaboration feed
 
-The planned project feed will bring human and agent updates, evidence, and pending decisions into one chronological view. The [UX epic](https://github.com/Ejaramillo1/loom-ide/issues/2) tracks this work. The [read-only view design](https://github.com/Ejaramillo1/generalist-gaming-agent/blob/4c05e93994a918a7acde749cfea951bae9d9d3ef/docs/feed/workbench/workbench-feed-view-design-revision.md) specifies how the IDE should replay committed events through `feed.read` and display decisions when only part of the history has loaded. The current human-input cards serve requests observed during Loom sessions.
+Open **Feed** in the desktop workbench to read project events and their evidence. The Rust reader calls `feed.read` on the configured loopback adapter. It keeps the bearer token out of the frontend. The view displays pending decisions, and an authorized human records the decision in the designated approval context. The Dell-hosted connection is tracked in the [pilot issue](https://github.com/Ejaramillo1/generalist-gaming-agent/issues/8).
 
 ## Verify a checkout
 
@@ -71,7 +71,7 @@ cargo test --locked --manifest-path native-app/Cargo.toml
 npm run test:spatial
 ```
 
-The spatial smoke test builds the frontend and starts its own preview and headless Chromium. Install Chromium or set `CHROMIUM_BIN` to its executable. For a dated account of what was exercised against a live gateway, see the [integration recheck](docs/audits/quiet-complexity-loom/18-integration-gaps.md). The [CI workflow](.github/workflows/ci.yml) currently targets `tauri-prototype`.
+The spatial smoke test builds the frontend and starts its own preview and headless Chromium. Install Chromium or set `CHROMIUM_BIN` to its executable. For a dated account of what was exercised against a live gateway, see the [integration recheck](docs/audits/quiet-complexity-loom/18-integration-gaps.md). The [CI workflow](.github/workflows/ci.yml) lists the branches and checks it runs.
 
 ## License
 
