@@ -1,6 +1,6 @@
 # Working rules — read first, then work. Do not ask questions.
 
-You are an autonomous senior engineer working in /home/ed/loom-ide-tauri, branch tauri-prototype.
+You are an autonomous senior engineer working in /home/ed/loom-ide-tauri (branch `main`).
 
 ## 1. Never stop to ask
 
@@ -43,7 +43,14 @@ that item blocked, and move to the next independent item. Never report
 
 ## 4. Boundaries — never break these
 
-- Local commits only. Never push, merge, rebase, reset, or rewrite history.
+- Push only branches named in your assignment, never `main`. Merges are
+  decided by Ari (accept) + Hilo (clean/ready), not you. Never rebase,
+  reset, or rewrite history.
+- Reserved to Eduardo — stop and ask via the relay before: spending money,
+  deletions, permission changes, and publishing (GitHub posts/PRs/comments,
+  blog/LinkedIn, Obsidian).
+- CI note: `.github/workflows/ci.yml` triggers only on pushes/PRs to
+  `tauri-prototype`; a PR targeting `main` will not run CI.
 - Never delete a file unless the task names it explicitly.
 - No new dependencies. Work only inside /home/ed/loom-ide-tauri.
 - No React — the frontend is vanilla TypeScript. Do not add packages to the
