@@ -2,7 +2,9 @@
 
 Loom IDE is a Tauri desktop app for working with Loom agents. Start with an intent, open a workspace, and work alongside an agent while keeping the conversation, files, and evidence together. The central sphere shows Loom’s connection and activity state. You can edit files, keep notes, and plan work locally while the gateway is offline.
 
-![Loom IDE in dark appearance, with the central sphere and workspace navigation](docs/babylon-migration/evidence/workspace/desktop-dark-closed.png)
+![Loom IDE overview with the central sphere, workspace shortcuts, and Conversation open](docs/screenshots/loom-ide-overview.webp)
+
+*Browser preview from GitHub `main` at `5c78a91`, with the default Sombrero Galaxy background and Loom offline.*
 
 ## Run it
 
@@ -41,6 +43,8 @@ sudo apt install build-essential pkg-config libwebkit2gtk-4.1-dev \
 | Experiments, workflows, and evidence | Compare experiment arms, track workflow outputs, and inspect recorded results. Work-level cost summaries use the IDE’s recorded runs. |
 
 The desktop shell uses vanilla TypeScript and CSS in [src/](src/) and Rust commands in [src-tauri/](src-tauri/). Native commands read local stores or call Loom over HTTP. The [stream reader](src-tauri/src/loom_stream.rs) handles both server-sent events and the gateway’s newline-delimited JSON responses.
+
+![The Work view in a fresh Loom IDE workspace, with the form to create the first work item](docs/screenshots/loom-ide-work.webp)
 
 ## The sphere and the spatial view
 
