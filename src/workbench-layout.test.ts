@@ -110,7 +110,7 @@ it("uses the sphere for Overview, preserves orbital shortcuts and removes the fl
   expect(indexHtml).toContain('aria-label="Return to Overview"');
   expect(indexHtml).not.toMatch(/workspace-nav|workspace-navigation-slot/);
   const orbit = indexHtml.slice(indexHtml.indexOf('<nav class="orbital-nav"'), indexHtml.indexOf('</nav>', indexHtml.indexOf('<nav class="orbital-nav"')));
-  expect([...orbit.matchAll(/>([^<>]+)<\/button>/g)].map(match => match[1])).toEqual(["Work", "Experiments", "Evidence", "Agents", "Knowledge", "Code"]);
+  expect([...orbit.matchAll(/>([^<>]+)<\/button>/g)].map(match => match[1])).toEqual(["Work", "Experiments", "Evidence", "Agents", "Feed", "Knowledge", "Code"]);
   expect(source).toContain('$("#overview-sphere").addEventListener("click"');
 });
 

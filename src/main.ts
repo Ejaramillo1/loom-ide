@@ -1,4 +1,5 @@
 import { loomState } from "./loom-state";
+import { applyFeedPage, emptyFeedState, escapeFeedText, feedEventSummary, switchFeedProject, type FeedState } from "./feed";
 import { installKnowledge } from "./knowledge";
 import { classifySkill } from "./api";
 import { getAppearance, setAppearance } from "./theme";
@@ -139,6 +140,7 @@ import {
   runMigration,
   getMcpServer,
   workMigrationPreview,
+  feedReadPage,
   cancelScheduleExecution,
   respondHumanRequest,
 } from "./api";
@@ -160,7 +162,7 @@ import { applyCodeTheme, createCodeEditor, languageForPath, setCodeLanguage, typ
 // State
 // ---------------------------------------------------------------------------
 
-type Mode = "code" | "experiment" | "work" | "agents" | "artifacts" | "spatial" | "knowledge";
+type Mode = "code" | "experiment" | "work" | "agents" | "artifacts" | "spatial" | "knowledge" | "feed";
 
 type NoteKind = "design" | "scratch";
 type RightTab = "context" | "conversation";
@@ -4608,6 +4610,70 @@ async function openMcpTools(serverName: string) {
   }
 }
 
+// Feed view — Track B pilot, read-only (design revision §§2–3).
+// One page at a time through the Rust feed_read_page command; the
+// bearer token never reaches this file. Decision-shaped records are
+// display-only. On cursor expiry the view rebuilds from the start;
+// on access loss it clears the project data and stops.
+let feedState: FeedState = emptyFeedState("my-ai-journey");
+let feedLoading = false;
+
+function renderFeed() {
+  const list = $("#feed-list") as HTMLElement;
+  const status = $("#feed-status") as HTMLElement;
+  status.textContent = feedState.statusText;
+  list.innerHTML = feedState.events.map((e) =>
+    `<article class="feed-event"><p><strong>${escapeFeedText(feedEventSummary(e))}</strong></p>` +
+    `<p class="feed-meta">${escapeFeedText(e.event_type)} · seq ${escapeFeedText(e.project_seq)} · ` +
+    `${escapeFeedText(e.author_principal_id ?? "unknown")} · ` +
+    `${escapeFeedText(e.recorded_at ?? e.occurred_at ?? "")} · ${escapeFeedText(e.mode ?? "shadow")}</p></article>`
+  ).join("");
+}
+
+async function loadFeedPage(rebuild = false) {
+  if (feedLoading) return;
+  feedLoading = true;
+  const status = $("#feed-status") as HTMLElement;
+  try {
+    if (rebuild) feedState = emptyFeedState(feedState.project);
+    const page = await feedReadPage(feedState.project, feedState.cursor, 50);
+    feedState = applyFeedPage(feedState, page, feedState.project);
+    renderFeed();
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (/cursor expired/i.test(msg)) {
+      status.textContent = "Rebuilding retained history";
+      feedLoading = false;
+      await loadFeedPage(true);
+      return;
+    }
+    if (/access denied/i.test(msg)) {
+      feedState = emptyFeedState(feedState.project);
+      feedState.status = "revoked";
+      feedState.statusText = "Access revoked — feed data cleared.";
+      renderFeed();
+    } else {
+      feedState.status = "offline";
+      feedState.statusText = `Feed unavailable: ${msg}`;
+      renderFeed();
+    }
+  } finally {
+    feedLoading = false;
+  }
+}
+
+function initFeedView() {
+  ($("#feed-refresh") as HTMLButtonElement).addEventListener("click", () => { void loadFeedPage(); });
+  ($("#feed-project") as HTMLSelectElement).addEventListener("change", (ev) => {
+    const project = (ev.target as HTMLSelectElement).value;
+    feedState = switchFeedProject(feedState, project);
+    renderFeed();
+    void loadFeedPage();
+  });
+  renderFeed();
+  void loadFeedPage();
+}
+
 function initAgentsView() {
   for (const btn of document.querySelectorAll<HTMLButtonElement>("#agents-tabs .tab")) {
     btn.addEventListener("click", () => setAgentsTab(btn.dataset.tab as "agents" | "mcp" | "apps"));
@@ -7917,6 +7983,7 @@ const ALL_VIEWS: Mode[] = [
   "agents",
   "artifacts",
   "knowledge",
+  "feed",
 ];
 
 // The workspace destinations offered from the View menu. Spatial leads so
@@ -8747,6 +8814,7 @@ async function init() {
   $("#session-delete").addEventListener("click", () => { void deleteSelectedSession(); });
   $("#session-resume").addEventListener("click", () => { void resumeSelectedSession(); });
   initAgentsView();
+  initFeedView();
 
   // Continuous re-probe while offline (§2.2.3): the connection state
   // revalidates itself every 10 s instead of staying stale. The one-shot

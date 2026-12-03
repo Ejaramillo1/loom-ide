@@ -83,6 +83,7 @@
                   <button type="button" data-workspace-mode="experiment">Experiments</button>
                   <button type="button" data-workspace-mode="knowledge" data-workspace-section="evidence">Evidence</button>
                   <button type="button" data-workspace-mode="agents">Agents</button>
+                  <button type="button" data-workspace-mode="feed">Feed</button>
                   <button type="button" data-workspace-mode="knowledge">Knowledge</button>
                   <button type="button" data-workspace-mode="code">Code</button>
                 </nav>
@@ -195,6 +196,25 @@
               <div id="mcp-list" class="scroll-list" hidden></div>
               <div id="apps-list" class="scroll-list" hidden></div>
               <p id="agents-notice" class="knowledge-notice" role="status" hidden></p>
+            </div>
+
+            <div id="view-feed" class="view view-list" hidden>
+              <div class="mode-head">
+                <div>
+                  <h2>Feed</h2>
+                  <p>Read-only timeline of committed project events. No posting, no approvals, no execution from here.</p>
+                </div>
+                <div class="knowledge-tools">
+                  <label for="feed-project">Project</label>
+                  <select id="feed-project">
+                    <option value="my-ai-journey">my-ai-journey</option>
+                    <option value="generalist-gaming-agent">generalist-gaming-agent</option>
+                  </select>
+                  <button id="feed-refresh" type="button" class="btn ghost">Refresh</button>
+                </div>
+              </div>
+              <p id="feed-status" class="knowledge-notice" role="status">Feed is not configured.</p>
+              <div id="feed-list" class="scroll-list"></div>
             </div>
 
             <div id="view-knowledge" class="view view-knowledge" hidden>
