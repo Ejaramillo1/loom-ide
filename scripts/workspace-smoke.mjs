@@ -49,7 +49,7 @@ try {
   if(width>=1100) assert.ok(metrics.chat.x>=metrics.sphere.x+metrics.sphere.w,'chat is not to the right of the sphere');
   else assert.ok(metrics.chat.x>=0 && metrics.chat.x+metrics.chat.w<=width,'floating chat extends beyond the screen');
   assert.ok(await evaluate(`!document.querySelector('.workspace-nav, #workspace-navigation-slot')`), 'floating menu remains');
-  assert.deepEqual(metrics.shortcuts.map(s=>s.label),['Work','Experiments','Evidence','Agents','Knowledge','Code']);
+  assert.deepEqual(metrics.shortcuts.map(s=>s.label),['Work','Experiments','Evidence','Agents','Feed','Knowledge','Code']);
   for(const shortcut of metrics.shortcuts) assert.ok(shortcut.x>=metrics.sphere.x && shortcut.y>=metrics.sphere.y && shortcut.x+shortcut.w<=metrics.sphere.x+metrics.sphere.w && shortcut.y+shortcut.h<=metrics.sphere.y+metrics.sphere.h,`${shortcut.label} is outside the sphere region`);
   if(width>=700) assert.ok(metrics.composer.y+metrics.composer.h<=height,'composer clipped');
   // Isolated DOM fixture checks intrinsic layout as cumulative reply text grows.
@@ -105,7 +105,7 @@ try {
   await waitFor(`document.querySelector('.scene').dataset.mode==='spatial'`);
   assert.ok(await evaluate(`window.originalChat===document.getElementById('chat-panel') && document.getElementById('chat-text').value==='Unsent smoke-test draft'`),'draft or chat identity lost');
   // Restored orbital shortcuts route correctly; the persistent sphere returns home.
-  for(const mode of ['work','experiment','agents','knowledge','code']){
+  for(const mode of ['work','experiment','agents','feed','knowledge','code']){
    await navigateMode(mode);
    assert.equal(await evaluate(`document.querySelector('.scene').dataset.mode`),mode);
    if(mode==='work') {
