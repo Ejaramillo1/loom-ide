@@ -46,6 +46,8 @@ The desktop shell uses vanilla TypeScript and CSS in [src/](src/) and Rust comma
 
 ![The Work view in a fresh Loom IDE workspace, with the form to create the first work item](docs/screenshots/loom-ide-work.webp)
 
+*Offline browser preview of the Work view before the first work item is created.*
+
 ## The sphere and the spatial view
 
 The spatial view runs **Babylon.js** inside the Tauri window. Vite builds its [player page](spatial-player-babylon.html) alongside the main interface. The sphere, Dark and White appearances, and reduced-motion behavior are part of the workbench design. See the [renderer decisions](docs/babylon-migration/decisions.md) and [workspace screenshots and checks](docs/babylon-migration/workspace-repair.md).
