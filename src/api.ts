@@ -6,6 +6,7 @@
 // server is not reachable, the calls fail and the UI says so.
 
 import { invoke } from "@tauri-apps/api/core";
+import type { FeedPage } from "./feed";
 
 /// The four autonomy levels, least to most permissive. Mirrors the backend.
 export const AUTONOMY_LEVELS: IntentAutonomy[] = [
@@ -867,6 +868,12 @@ async function invokeCmd<T>(
     );
   }
   return invoke<T>(command, args);
+}
+
+export async function feedReadPage(project: string, cursor: string | null, limit: number): Promise<FeedPage> {
+  // Track B pilot: read-only. The bearer token lives only in the Rust
+  // backend (TRACKB_FEED_TOKEN env); it never reaches this file.
+  return invokeCmd<FeedPage>("feed_read_page", { project, cursor, limit });
 }
 
 export async function getLoomStatus(): Promise<LoomStatus> {

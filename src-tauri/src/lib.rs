@@ -23,6 +23,7 @@ use std::time::{Duration, Instant};
 use tauri::{AppHandle, Manager, State};
 
 mod experiment;
+mod feed_reader;
 mod knowledge;
 #[path = "../../shared/navigation.rs"]
 mod navigation;
@@ -2490,6 +2491,7 @@ pub fn run() {
             loom_stream::provider_abtest,
             loom_stream::pattern_updates_stream,
             loom_stream::task_updates_stream,
+            feed_reader::feed_read_page,
             loom_http::mcp_servers_list,
             loom_http::mcp_server_get,
             loom_http::mcp_server_add,
