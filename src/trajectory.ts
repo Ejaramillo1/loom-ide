@@ -1,5 +1,5 @@
 // The wire format uses decimal strings; never coerce sequences to Number.
-export interface TraceMeta { project:string; traceId:string; rootTraceId:string; sourceSessionId:string; nextSeq:string; headerJson:string; inheritedEventCount:string; parentSourceSessionId?:string }
+export interface TraceMeta { project:string; traceId:string; rootTraceId:string; sourceSessionId:string; nextSeq:string; headerJson:string; inheritedEventCount:string; parentSourceSessionId?:string; loomSessionId?:string }
 export interface TraceEvent { eventId:string; sourceSeq:string; eventType:string; occurredAtMs:string; eventJson:string; contentHash:string }
 export interface TracePage {metadata:TraceMeta;events:TraceEvent[];nextCursor:string;hasMore:boolean;snapshotHighWatermark:string;coverage:string}
 export interface TraceList {trajectories:TraceMeta[];nextCursor:string;hasMore:boolean}
@@ -9,6 +9,7 @@ const seq=(v:unknown):v is string=>text(v)&&/^(0|[1-9]\d*)$/.test(v);
 export const validTraceId=(v:unknown):v is string=>text(v)&&/^trj_[a-f0-9]{64}$/.test(v);
 export function meta(v:unknown,project:string):TraceMeta{
  if(!record(v)||v.project!==project||!validTraceId(v.traceId)||!validTraceId(v.rootTraceId)||!text(v.sourceSessionId)||!seq(v.nextSeq)||!text(v.headerJson)||!seq(v.inheritedEventCount))throw Error("Invalid trajectory metadata");
+ if(v.loomSessionId!==undefined&&!text(v.loomSessionId))throw Error("Invalid Loom session");
  if(v.parentSourceSessionId!==undefined&&!text(v.parentSourceSessionId))throw Error("Invalid parent session");
  return v as unknown as TraceMeta;
 }
@@ -46,17 +47,17 @@ const dataOf=(e:TraceEvent)=>{const r=rawEvent(e);return record(r.data)?r.data:{
 export function pairedRecords(selected:TraceEvent,events:TraceEvent[]):TraceEvent[]{
  const d=dataOf(selected),raw=rawEvent(selected);
  const tool=selected.eventType==="tool/call"||selected.eventType==="tool/result";
- const ptc=selected.eventType==="tool/ptc-dispatch-start"||selected.eventType==="tool/ptc-dispatch";
- if(!tool&&!ptc)return [selected];
- const opposite=selected.eventType==="tool/call"?"tool/result":selected.eventType==="tool/result"?"tool/call":selected.eventType==="tool/ptc-dispatch-start"?"tool/ptc-dispatch":"tool/ptc-dispatch-start";
+ const model=selected.eventType==="model/request"||selected.eventType==="model/response";
+ if(!tool&&!model)return [selected];
+ const opposite=selected.eventType==="tool/call"?"tool/result":selected.eventType==="tool/result"?"tool/call":selected.eventType==="model/request"?"model/response":"model/request";
  const callId=(x:Record<string,unknown>)=>x.callId??(record(x.message)?x.message.toolCallId:undefined);
  const refs=(x:Record<string,unknown>)=>Array.isArray(x.sourceEventSeqs)?x.sourceEventSeqs:[];
  const candidates=events.filter(e=>{
   if(e.eventType!==opposite)return false;
   const other=dataOf(e),r=rawEvent(e);
   if(refs(raw).some(n=>String(n)===e.sourceSeq)||refs(r).some(n=>String(n)===selected.sourceSeq))return true;
-  if(ptc)return text(d.subCallId)&&other.subCallId===d.subCallId&&other.parentCallId===d.parentCallId&&other.rootCallId===d.rootCallId;
-  return text(callId(d))&&callId(d)===callId(other)&&d.turn===other.turn&&d.step===other.step;
+  if(model)return text(d.attemptId)&&d.attemptId===other.attemptId&&d.turnId===other.turnId;
+  return text(callId(d))&&callId(d)===callId(other)&&d.turnId===other.turnId&&d.turn===other.turn&&d.step===other.step;
  });
  return candidates.length===1?[selected,candidates[0]].sort((a,b)=>BigInt(a.sourceSeq)<BigInt(b.sourceSeq)?-1:1):[selected];
 }
@@ -65,14 +66,16 @@ export function inspectRecord(selected:TraceEvent,events:TraceEvent[],tab:Inspec
  const raw=records.map(rawEvent);
  if(tab==="Raw")return JSON.stringify(raw.length===1?raw[0]:raw,null,2);
  const d=dataOf(selected);
- if(tab==="Summary")return eventLabel(selected)+"\nSource sequence "+selected.sourceSeq+"\n"+(records.length===2?"Matched tool records: "+records.map(e=>e.sourceSeq).join(", "):"No unambiguous paired record loaded. Context reconstruction unavailable.");
+ if(tab==="Summary")return eventLabel(selected)+"\nSource sequence "+selected.sourceSeq+"\n"+(records.length===2?"Matched records: "+records.map(e=>e.sourceSeq).join(", "):"No unambiguous paired record loaded. Context reconstruction unavailable.");
  if(tab==="Timing"){
+  const completed=records.find(e=>typeof dataOf(e).durationMs==="number");
+  if(completed)return "Recorded operation duration: "+dataOf(completed).durationMs+" ms.";
   if(records.length!==2)return "Recorded time: "+selected.occurredAtMs+" ms since Unix epoch. Duration unknown.";
   const delta=BigInt(records[1].occurredAtMs)-BigInt(records[0].occurredAtMs);
-  return delta<0n?"Clock anomaly; duration unknown.":"Recorded interval: "+delta+" ms (not exclusive tool CPU time).";
+  return delta<0n?"Clock anomaly; duration unknown.":"Recorded interval: "+delta+" ms (not exclusive execution time).";
  }
- const input=records.find(e=>e.eventType==="tool/call"||e.eventType==="tool/ptc-dispatch-start");
- const output=records.find(e=>e.eventType==="tool/result"||e.eventType==="tool/ptc-dispatch");
- const value=tab==="Input"?(input?dataOf(input).arguments:d.message??d.header??d):output?dataOf(output):d.stream??d.message??d;
+ const input=records.find(e=>e.eventType==="tool/call"||e.eventType==="model/request");
+ const output=records.find(e=>e.eventType==="tool/result"||e.eventType==="model/response");
+ const value=tab==="Input"?(input?(input.eventType==="model/request"?dataOf(input):dataOf(input).arguments):d.userMessage??d.message??d.header??d):output?dataOf(output):d.stream??d.message??d;
  return typeof value==="string"?value:JSON.stringify(value,null,2);
 }

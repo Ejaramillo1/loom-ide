@@ -19,9 +19,9 @@ export function installTrajectoryView() {
   el("inspector").textContent=inspected?inspectRecord(inspected,events,tab):"Select a recorded event.";
  }
  function render(){
-  el("runs").replaceChildren(...roots.map(m=>button(m.sourceSessionId,m.traceId===root,()=>void selectRoot(m.traceId))));
-  const parentIds=new Set(sessions.map(m=>m.sourceSessionId));
-  el("sessions").replaceChildren(...sessions.map(m=>button((m.parentSourceSessionId?"↳ "+m.parentSourceSessionId+" / ":"")+m.sourceSessionId+(m.parentSourceSessionId&&!parentIds.has(m.parentSourceSessionId)?" (parent not loaded)":""),m.traceId===selected,()=>void selectStream(m.traceId))));
+  el("runs").replaceChildren(...roots.map(m=>button(m.loomSessionId??m.sourceSessionId,m.traceId===root,()=>void selectRoot(m.traceId))));
+  const parents=new Map(sessions.map(m=>[m.sourceSessionId,m.loomSessionId??m.sourceSessionId]));
+  el("sessions").replaceChildren(...sessions.map(m=>button((m.parentSourceSessionId?"↳ "+(parents.get(m.parentSourceSessionId)??"parent not loaded")+" / ":"")+(m.loomSessionId??m.sourceSessionId),m.traceId===selected,()=>void selectStream(m.traceId))));
   el("events").replaceChildren(...events.map(e=>button("#"+e.sourceSeq+" "+(currentMeta&&BigInt(e.sourceSeq)<BigInt(currentMeta.inheritedEventCount)?"[inherited] ":"")+eventLabel(e),e.eventId===inspected?.eventId,()=>{inspected=e;tab="Summary";render();})));
   renderInspector();
   el("more-runs").hidden=!rootsMore;el("more-sessions").hidden=!sessionsMore;el("more-events").hidden=!eventsMore;

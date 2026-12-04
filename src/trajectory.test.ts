@@ -12,3 +12,11 @@ it("matches tools only by scoped call ID and shows actual interval",()=>{
   expect(inspectRecord(call,[call,result],"Input")).toBe("bad json");
   expect(inspectRecord(call,[call,result],"Timing")).toContain("20 ms");
 });
+it("pairs native model attempts, not other retry attempts, and shows normalized messages",()=>{
+ const request:TraceEvent={...ev("0"),eventType:"model/request",eventJson:JSON.stringify({data:{attemptId:"attempt1",turnId:"turn1",messages:[{Role:"user",Content:"hello"}]}})};
+ const response:TraceEvent={...ev("1"),eventType:"model/response",eventJson:JSON.stringify({data:{attemptId:"attempt1",turnId:"turn1",content:"answer",durationMs:19}})};
+ const retry:TraceEvent={...ev("2"),eventType:"model/response",eventJson:JSON.stringify({data:{attemptId:"attempt2",turnId:"turn1",content:"other"}})};
+ expect(inspectRecord(response,[request,response,retry],"Input")).toContain("hello");
+ expect(inspectRecord(request,[request,response,retry],"Output")).toContain("answer");
+ expect(inspectRecord(request,[request,response,retry],"Timing")).toContain("19 ms");
+});
