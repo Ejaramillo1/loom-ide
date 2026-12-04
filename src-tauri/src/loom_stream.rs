@@ -1051,6 +1051,28 @@ fn read_response_events<R: BufRead>(
     })
 }
 
+/// Build the raw HTTP/1.1 request for a Loom stream. Streams use their own
+/// TCP connection (SSE), so they must carry the same bearer as the unary
+/// path (`loom_http_raw`) when the server runs with required JWT auth.
+fn stream_request(
+    method: &str,
+    path: &str,
+    addr: &std::net::SocketAddr,
+    slot_origin: &str,
+    body: &str,
+) -> Result<String, String> {
+    let auth = match super::loom_server_token() {
+        Ok(Some(token)) => format!("Authorization: Bearer {token}\r\n"),
+        Ok(None) => String::new(),
+        Err(e) => return Err(e),
+    };
+    Ok(format!(
+        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\n{slot_origin}{auth}Content-Type: application/json\r\nAccept: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        body.len(),
+        body
+    ))
+}
+
 /// Consume one stream from Loom: connect, write the request, decode the
 /// response (head, chunked/Content-Length framing), and re-emit decoded
 /// events as Tauri events.
@@ -1090,11 +1112,7 @@ fn run_stream<R: tauri::Runtime>(
     } else {
         ""
     };
-    let request = format!(
-        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\n{slot_origin}Content-Type: application/json\r\nAccept: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-        body.len(),
-        body
-    );
+    let request = stream_request(method, path, &addr, &slot_origin, body)?;
     stream
         .write_all(request.as_bytes())
         .map_err(|e| e.to_string())?;
@@ -1157,6 +1175,30 @@ mod tests {
         // tell whether its Stop cancelled anything (§2.1.2).
         let result = cancel_loom_stream("never-started".to_string());
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn stream_request_carries_bearer_when_token_is_set() {
+        let addr: std::net::SocketAddr = "127.0.0.1:5006".parse().unwrap();
+        unsafe { std::env::set_var("LOOM_SERVER_TOKEN", "stub-token") };
+        let req = stream_request(
+            "POST",
+            "/v1/weave:stream",
+            &addr,
+            "X-Loom-Slot-Origin: interactive\r\n",
+            r#"{"sessionId":"s"}"#,
+        )
+        .unwrap();
+        assert!(req.starts_with("POST /v1/weave:stream HTTP/1.1\r\n"), "{req}");
+        assert!(req.contains("Authorization: Bearer stub-token"), "{req}");
+        assert!(
+            req.contains("X-Loom-Slot-Origin: interactive\r\n"),
+            "{req}"
+        );
+        unsafe { std::env::remove_var("LOOM_SERVER_TOKEN") };
+        let req = stream_request("POST", "/v1/weave:stream", &addr, "", r#"{"sessionId":"s"}"#)
+            .unwrap();
+        assert!(!req.contains("Authorization"), "{req}");
     }
 
     #[test]
