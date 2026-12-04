@@ -1509,6 +1509,29 @@ pub(crate) fn loom_addr() -> String {
         .unwrap_or_else(|| "127.0.0.1:5006".to_string())
 }
 
+/// The bearer token sent on the main Loom connection when the server runs
+/// with required JWT auth. `LOOM_SERVER_TOKEN` is optional: when unset (or
+/// empty) the IDE sends no Authorization header, preserving the legacy
+/// auth-disabled / x-user-id behavior. A set-but-invalid token is a hard
+/// error so a silently skipped header can't masquerade as "auth not needed".
+pub(crate) fn loom_server_token() -> Result<Option<String>, String> {
+    match std::env::var("LOOM_SERVER_TOKEN") {
+        Ok(v) => {
+            let token = v.trim().to_string();
+            if token.is_empty() {
+                return Ok(None);
+            }
+            // Printable ASCII only: a bearer is a single opaque value and must
+            // not contain CR/LF (header injection) or non-ASCII bytes.
+            if !token.bytes().all(|b| b.is_ascii_graphic()) {
+                return Err("LOOM_SERVER_TOKEN must contain only printable ASCII".into());
+            }
+            Ok(Some(token))
+        }
+        Err(_) => Ok(None),
+    }
+}
+
 fn loom_http_raw(
     method: &str,
     path: &str,
@@ -1529,6 +1552,9 @@ fn loom_http_raw(
         .map_err(|e| e.to_string())?;
     let body = body.unwrap_or_default();
     let mut headers = String::from("Content-Type: application/json\r\n");
+    if let Some(token) = loom_server_token()? {
+        headers.push_str(&format!("Authorization: Bearer {token}\r\n"));
+    }
     for (name, value) in extra_headers {
         headers.push_str(name);
         headers.push_str(": ");

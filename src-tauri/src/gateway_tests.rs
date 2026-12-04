@@ -264,3 +264,52 @@ fn live_gateway_responses_parse() {
         .unwrap();
     }
 }
+
+#[test]
+fn loom_server_token_is_optional_and_validated() {
+    unsafe { std::env::remove_var("LOOM_SERVER_TOKEN") };
+    assert_eq!(loom_server_token().unwrap(), None);
+
+    unsafe { std::env::set_var("LOOM_SERVER_TOKEN", "  bearer-123  ") };
+    assert_eq!(loom_server_token().unwrap().as_deref(), Some("bearer-123"));
+
+    // A CR/LF in a bearer would enable header injection; reject it loudly.
+    unsafe { std::env::set_var("LOOM_SERVER_TOKEN", "bad\ntoken") };
+    assert!(loom_server_token().is_err());
+
+    unsafe { std::env::remove_var("LOOM_SERVER_TOKEN") };
+}
+
+#[test]
+fn main_connection_sends_bearer_header_when_token_is_set() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    unsafe {
+        std::env::set_var("LOOM_ADDR", format!("127.0.0.1:{port}"));
+        std::env::set_var("LOOM_SERVER_TOKEN", "stub-token");
+    }
+    let handle = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut buf = [0u8; 4096];
+        let n = std::io::Read::read(&mut stream, &mut buf).unwrap();
+        let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+        assert!(req.starts_with("GET /v1/sessions "), "{req}");
+        assert!(req.contains("Authorization: Bearer stub-token"), "{req}");
+        let body = r#"{"sessions":[]}"#;
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        std::io::Write::write_all(&mut stream, resp.as_bytes()).unwrap();
+    });
+    let (status, payload) =
+        loom_http_raw("GET", "/v1/sessions", None, std::time::Duration::from_secs(5), &[])
+            .unwrap();
+    handle.join().unwrap();
+    assert_eq!(status, 200);
+    assert_eq!(String::from_utf8_lossy(&payload), r#"{"sessions":[]}"#);
+    unsafe {
+        std::env::remove_var("LOOM_ADDR");
+        std::env::remove_var("LOOM_SERVER_TOKEN");
+    }
+}
