@@ -27,6 +27,7 @@ mod feed_reader;
 mod knowledge;
 #[path = "../../shared/navigation.rs"]
 mod navigation;
+mod trajectory_reader;
 use experiment::{Experiment, ExperimentStore};
 mod loom_http;
 mod loom_stream;
@@ -2492,6 +2493,7 @@ pub fn run() {
             loom_stream::pattern_updates_stream,
             loom_stream::task_updates_stream,
             feed_reader::feed_read_page,
+            trajectory_reader::trajectory_read,
             loom_http::mcp_servers_list,
             loom_http::mcp_server_get,
             loom_http::mcp_server_add,

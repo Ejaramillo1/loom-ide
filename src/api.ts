@@ -1590,3 +1590,5 @@ export const requestToolPermissionCmd = (
 export const getTlsStatus = () => invokeCmd<unknown>("tls_status");
 export const renewCertificate = () => invokeCmd<unknown>("tls_renew");
 export const runMigration = () => invokeCmd<unknown>("run_migration");
+
+export const trajectoryRead = (project:string, trace:string|null, root:string|null, cursor:string|null, limit=50) => invokeCmd<unknown>("trajectory_read",{project,trace,root,cursor,limit});

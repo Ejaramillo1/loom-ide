@@ -1,3 +1,5 @@
+import { installTrajectoryView } from "./trajectory-view";
+import { validTraceId } from "./trajectory";
 import { loomState } from "./loom-state";
 import { applyFeedPage, emptyFeedState, escapeFeedText, feedEventSummary, switchFeedProject, type FeedState } from "./feed";
 import { installKnowledge } from "./knowledge";
@@ -162,7 +164,7 @@ import { applyCodeTheme, createCodeEditor, languageForPath, setCodeLanguage, typ
 // State
 // ---------------------------------------------------------------------------
 
-type Mode = "code" | "experiment" | "work" | "agents" | "artifacts" | "spatial" | "knowledge" | "feed";
+type Mode = "code" | "experiment" | "work" | "agents" | "artifacts" | "spatial" | "knowledge" | "feed" | "trajectories";
 
 type NoteKind = "design" | "scratch";
 type RightTab = "context" | "conversation";
@@ -4615,6 +4617,7 @@ async function openMcpTools(serverName: string) {
 // bearer token never reaches this file. Decision-shaped records are
 // display-only. On cursor expiry the view rebuilds from the start;
 // on access loss it clears the project data and stops.
+let trajectoryView: ReturnType<typeof installTrajectoryView> | undefined;
 let feedState: FeedState = emptyFeedState("my-ai-journey");
 let feedLoading = false;
 
@@ -4628,6 +4631,14 @@ function renderFeed() {
     `${escapeFeedText(e.author_principal_id ?? "unknown")} · ` +
     `${escapeFeedText(e.recorded_at ?? e.occurred_at ?? "")} · ${escapeFeedText(e.mode ?? "shadow")}</p></article>`
   ).join("");
+  for (const [i,event] of feedState.events.entries()) {
+    const id=event.payload?.trace_id;
+    if (event.event_type !== "trajectory.available" || !validTraceId(id)) continue;
+    const b=document.createElement("button"); b.type="button"; b.className="btn ghost"; b.textContent="Open trajectory";
+    const project=feedState.project;
+    b.addEventListener("click",()=>{setMode("trajectories");void trajectoryView?.open(project,id);});
+    list.children[i]?.append(b);
+  }
 }
 
 async function loadFeedPage(rebuild = false) {
@@ -7984,11 +7995,12 @@ const ALL_VIEWS: Mode[] = [
   "artifacts",
   "knowledge",
   "feed",
+  "trajectories",
 ];
 
 // The workspace destinations offered from the View menu. Spatial leads so
 // the home view is reachable now that the footer is gone.
-const VIEW_MENU_MODES = ["spatial", "code", "experiment", "work", "agents", "knowledge"] as const;
+const VIEW_MENU_MODES = ["spatial", "code", "experiment", "work", "agents", "knowledge", "feed", "trajectories"] as const;
 
 let appMenu: ReturnType<typeof installAppMenu> | null = null;
 
@@ -8175,7 +8187,9 @@ function setMode(next: Mode) {
   else otherPane = { tab: rightTab, open: rightOpen };
   const previousDrawer = isRightDrawer();
   const pane = next === "spatial" ? spatialPane : mode === "spatial" ? otherPane : { tab: rightTab, open: rightOpen };
+  if (mode === "trajectories") trajectoryView?.stop();
   mode = next;
+  if (next === "trajectories") void trajectoryView?.start((document.getElementById("trajectory-project") as HTMLInputElement).value);
   rightTab = pane.tab;
   rightOpen = isRightDrawer() && !previousDrawer ? false : pane.open;
   if (!rightOpen) resetRightColWidth();
@@ -8814,6 +8828,7 @@ async function init() {
   $("#session-delete").addEventListener("click", () => { void deleteSelectedSession(); });
   $("#session-resume").addEventListener("click", () => { void resumeSelectedSession(); });
   initAgentsView();
+  trajectoryView = installTrajectoryView();
   initFeedView();
 
   // Continuous re-probe while offline (§2.2.3): the connection state

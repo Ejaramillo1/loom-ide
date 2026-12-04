@@ -217,6 +217,14 @@
               <div id="feed-list" class="scroll-list"></div>
             </div>
 
+            <div id="view-trajectories" class="view view-list" hidden>
+              <div class="mode-head"><div><h2>Trajectories</h2><p>Durable recorded sessions · read only · no replay</p></div>
+              <div class="knowledge-tools"><label for="trajectory-project">Project</label><input id="trajectory-project" value="loom" maxlength="256"><button id="trajectory-refresh" type="button" class="btn ghost">Refresh</button></div></div>
+              <p id="trajectory-status" role="status" class="knowledge-notice">Select a project to load retained history.</p>
+              <div class="trajectory-layout"><section><h3>Runs</h3><div id="trajectory-runs"></div><button id="trajectory-more-runs" type="button" class="btn ghost" hidden>More runs</button><h3>Sessions</h3><div id="trajectory-sessions"></div><button id="trajectory-more-sessions" type="button" class="btn ghost" hidden>More sessions</button></section>
+              <section><h3>Recorded events</h3><div id="trajectory-events"></div><button id="trajectory-more-events" type="button" class="btn ghost" hidden>Load more</button></section>
+              <section><h3>Inspector</h3><p>Recorded source, not exact provider-wire data. Attachments are unavailable.</p><div id="trajectory-tabs" aria-label="Inspector tabs"></div><pre id="trajectory-inspector"></pre></section></div>
+            </div>
             <div id="view-knowledge" class="view view-knowledge" hidden>
               <div class="mode-head">
                 <h2>Knowledge</h2>
