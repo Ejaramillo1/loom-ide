@@ -2,6 +2,7 @@ import { loomState } from "./loom-state";
 import { applyFeedPage, emptyFeedState, escapeFeedText, feedEventSummary, switchFeedProject, type FeedState } from "./feed";
 import { installKnowledge } from "./knowledge";
 import { classifySkill } from "./api";
+import { buildAgentConfig, normalizePatterns, normalizePresets, parseSkillNames, type AgentPresetView } from "./agent-create";
 import { getAppearance, setAppearance } from "./theme";
 import { installSpatialWorkbench, notifySpatialVaultChanged, notifySpatialState, notifySpatialBackground } from "./spatial";
 import "./style.css";
@@ -116,6 +117,7 @@ import {
   reloadAgent,
   deleteAgent,
   listAgentPresets,
+  listPatterns,
   listApps,
   deleteSession,
   resumeSession,
@@ -4011,7 +4013,11 @@ let mcpServers: McpServer[] = [];
 /** The server being edited in the MCP dialog; null = add mode. */
 let editingMcpName: string | null = null;
 let apps: unknown[] = [];
-let agentPresets: unknown[] = [];
+let agentPresets: AgentPresetView[] = [];
+/** Catalog models for the create dialog, keyed by option value. */
+let agentCreateModels = new Map<string, ModelInfo>();
+/** Bumped per dialog open so a slow catalog load from an earlier open is ignored. */
+let agentCreateLoad = 0;
 
 function agentsNotice(text: string, isError = false) {
   const note = $("#agents-notice") as HTMLElement;
@@ -4710,6 +4716,10 @@ function initAgentsView() {
   $("#agent-create-cancel").addEventListener("click", () => ($("#agent-create-dialog") as HTMLDialogElement).close());
   $("#agent-create-submit").addEventListener("click", () => { void submitAgentCreate(); });
   $("#agent-describe-btn").addEventListener("click", () => { void describeAgent(); });
+  $("#agent-config-rebuild").addEventListener("click", () => {
+    setAgentConfigManual(false);
+    syncAgentConfigFromPickers();
+  });
   $("#trace-close").addEventListener("click", () => ($("#trace-dialog") as HTMLDialogElement).close());
   $("#migration-close").addEventListener("click", () => ($("#migration-dialog") as HTMLDialogElement).close());
   $("#permission-close").addEventListener("click", () => ($("#permission-dialog") as HTMLDialogElement).close());
@@ -4774,35 +4784,215 @@ async function submitMcpServer() {
   }
 }
 
+function agentCreateField<T extends HTMLElement>(id: string): T {
+  return $(`#${id}`) as T;
+}
+
+function setAgentCreateNote(id: string, text: string) {
+  agentCreateField<HTMLElement>(id).textContent = text;
+}
+
+/** True once the JSON was edited by hand or by the Weaver; the pickers then stop overwriting it. */
+let agentConfigManual = false;
+
+function setAgentConfigManual(manual: boolean) {
+  agentConfigManual = manual;
+  agentCreateField<HTMLElement>("agent-config-note").hidden = !manual;
+}
+
+function renderAgentChecklist(containerId: string, rows: { value: string; label: string; title?: string }[], checked: Set<string>) {
+  const container = agentCreateField<HTMLElement>(containerId);
+  container.replaceChildren();
+  for (const row of rows) {
+    const label = document.createElement("label");
+    label.className = "agent-create-check";
+    if (row.title) label.title = row.title;
+    const box = document.createElement("input");
+    box.type = "checkbox";
+    box.value = row.value;
+    box.checked = checked.has(row.value);
+    label.append(box, document.createTextNode(row.label));
+    container.append(label);
+  }
+}
+
+function checkedAgentValues(containerId: string): string[] {
+  return [...agentCreateField<HTMLElement>(containerId).querySelectorAll<HTMLInputElement>("input[type=checkbox]:checked")]
+    .map((box) => box.value);
+}
+
+/** Tool catalog from Loom; null until loaded (or when it failed). */
+let agentToolCatalog: ToolDefinition[] | null = null;
+
+function renderAgentTools(checked: Set<string>) {
+  const rows = (agentToolCatalog ?? []).map((t) => ({ value: t.name, label: t.name, title: t.description }));
+  // Preset tools Loom did not list stay visible so the preset is honored.
+  for (const name of checked) {
+    if (!rows.some((r) => r.value === name)) rows.push({ value: name, label: `${name} (from preset)`, title: "" });
+  }
+  renderAgentChecklist("agent-tools", rows, checked);
+}
+
+function selectedAgentPreset(): AgentPresetView | undefined {
+  const id = agentCreateField<HTMLSelectElement>("agent-preset").value;
+  return agentPresets.find((p) => p.id === id);
+}
+
+function applyAgentPresetPick() {
+  const preset = selectedAgentPreset();
+  setAgentCreateNote("agent-preset-note", preset?.description ?? "");
+  renderAgentTools(new Set(preset?.defaults.tools ?? []));
+}
+
+function syncAgentConfigFromPickers() {
+  if (agentConfigManual) return;
+  const model = agentCreateModels.get(agentCreateField<HTMLSelectElement>("agent-model").value);
+  const config = buildAgentConfig({
+    name: agentCreateField<HTMLInputElement>("agent-name").value,
+    description: agentCreateField<HTMLInputElement>("agent-description").value,
+    systemPrompt: agentCreateField<HTMLTextAreaElement>("agent-system-prompt").value,
+    activeProvider: agentCreateField<HTMLSelectElement>("agent-provider").value,
+    llmProvider: model?.provider ?? "",
+    llmModel: model?.id ?? "",
+    tools: checkedAgentValues("agent-tools"),
+    mcpServers: checkedAgentValues("agent-mcp"),
+    skills: parseSkillNames(agentCreateField<HTMLInputElement>("agent-skills").value),
+    patternGuidance: agentCreateField<HTMLInputElement>("agent-patterns").checked,
+    patterns: checkedAgentValues("agent-pattern-list"),
+  }, selectedAgentPreset());
+  agentCreateField<HTMLTextAreaElement>("agent-config").value = JSON.stringify(config, null, 2);
+}
+
+function resetAgentSelect(id: string, emptyLabel: string): HTMLSelectElement {
+  const select = agentCreateField<HTMLSelectElement>(id);
+  select.replaceChildren(new Option(emptyLabel, ""));
+  return select;
+}
+
 async function openAgentCreateDialog() {
   const dialog = $("#agent-create-dialog") as HTMLDialogElement;
+  const load = ++agentCreateLoad;
+  const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
   ($("#agent-create-error") as HTMLElement).hidden = true;
-  ($("#agent-describe") as HTMLTextAreaElement).value = "";
-  ($("#agent-config") as HTMLTextAreaElement).value = "";
-  const preset = $("#agent-preset") as HTMLSelectElement;
-  preset.innerHTML = "";
-  const none = document.createElement("option");
-  none.value = "";
-  none.textContent = "No preset";
-  preset.append(none);
-  dialog.showModal();
-  try {
-    agentPresets = await listAgentPresets();
-  } catch {
-    agentPresets = [];
+  for (const id of ["agent-describe", "agent-name", "agent-description", "agent-system-prompt", "agent-skills"]) {
+    agentCreateField<HTMLInputElement>(id).value = "";
   }
-  for (const raw of agentPresets) {
-    const p = raw as { name?: string; description?: string };
-    const opt = document.createElement("option");
-    opt.value = p.name ?? "";
-    opt.textContent = p.name ?? "(unnamed preset)";
-    preset.append(opt);
-  }
-  preset.onchange = () => {
-    if (!preset.value) return;
-    const picked = agentPresets.find((r) => (r as { name?: string }).name === preset.value);
-    ($("#agent-config") as HTMLTextAreaElement).value = picked ? JSON.stringify(picked, null, 2) : "";
+  agentCreateField<HTMLInputElement>("agent-patterns").checked = true;
+  agentCreateField<HTMLElement>("agent-create-offline").hidden = true;
+  const preset = resetAgentSelect("agent-preset", "Scratch (no preset)");
+  const provider = resetAgentSelect("agent-provider", "Server default");
+  const model = resetAgentSelect("agent-model", "Server default");
+  agentPresets = [];
+  agentCreateModels = new Map();
+  agentToolCatalog = null;
+  renderAgentChecklist("agent-tools", [], new Set());
+  renderAgentChecklist("agent-mcp", [], new Set());
+  renderAgentChecklist("agent-pattern-list", [], new Set());
+  setAgentCreateNote("agent-preset-note", "Loading presets…");
+  setAgentCreateNote("agent-provider-note", "Loading providers…");
+  setAgentCreateNote("agent-model-note", "Loading models…");
+  setAgentCreateNote("agent-tools-note", "Loading tools…");
+  setAgentCreateNote("agent-mcp-note", "Loading MCP servers…");
+  setAgentCreateNote("agent-patterns-note", "Loading patterns…");
+  setAgentConfigManual(false);
+  syncAgentConfigFromPickers();
+  dialog.oninput = (event) => {
+    const id = (event.target as HTMLElement).id;
+    if (id === "agent-describe") return;
+    if (id === "agent-config") return setAgentConfigManual(true);
+    if (id === "agent-preset") applyAgentPresetPick();
+    syncAgentConfigFromPickers();
   };
+  dialog.showModal();
+
+  // Each catalog loads on its own so one failure never blocks the others
+  // or manual entry.
+  const [presets, providers, models, tools, servers, patterns] = await Promise.allSettled([
+    listAgentPresets(),
+    listProviders(),
+    listModels(),
+    listTools(),
+    listMcpServers(),
+    listPatterns(),
+  ]);
+  if (load !== agentCreateLoad) return;
+
+  if (presets.status === "fulfilled") {
+    agentPresets = normalizePresets(presets.value);
+    for (const p of agentPresets) preset.append(new Option(p.label, p.id));
+    setAgentCreateNote("agent-preset-note", agentPresets.length ? "" : "Loom offers no presets — start from scratch.");
+  } else {
+    setAgentCreateNote("agent-preset-note", `Could not load presets: ${errText(presets.reason)}`);
+  }
+
+  if (providers.status === "fulfilled") {
+    for (const p of providers.value) {
+      const detail = [p.config.provider, p.config.model].filter(Boolean).join("/");
+      provider.append(new Option(`${p.name}${detail ? ` (${detail})` : ""}${p.active ? " · active" : ""}`, p.name));
+    }
+    setAgentCreateNote("agent-provider-note", providers.value.length ? "" : "Loom has no named providers — the model below, or the server default, is used.");
+  } else {
+    setAgentCreateNote("agent-provider-note", `Could not load providers: ${errText(providers.reason)}`);
+  }
+
+  if (models.status === "fulfilled") {
+    const groups = new Map<string, HTMLOptGroupElement>();
+    for (const m of models.value) {
+      if (!m.id || !m.provider) continue;
+      let group = groups.get(m.provider);
+      if (!group) {
+        group = document.createElement("optgroup");
+        group.label = m.provider;
+        groups.set(m.provider, group);
+        model.append(group);
+      }
+      const key = `${m.provider}/${m.id}`;
+      agentCreateModels.set(key, m);
+      group.append(new Option(m.name && m.name !== m.id ? `${m.name} (${m.id})` : m.id, key));
+    }
+    setAgentCreateNote("agent-model-note", agentCreateModels.size ? "" : "Loom listed no models — the server default is used.");
+  } else {
+    setAgentCreateNote("agent-model-note", `Could not load models: ${errText(models.reason)}`);
+  }
+
+  if (tools.status === "fulfilled") {
+    agentToolCatalog = tools.value;
+    setAgentCreateNote("agent-tools-note", tools.value.length ? "" : "Loom listed no tools.");
+  } else {
+    setAgentCreateNote("agent-tools-note", `Could not load tools: ${errText(tools.reason)}`);
+  }
+  applyAgentPresetPick();
+
+  if (servers.status === "fulfilled") {
+    renderAgentChecklist("agent-mcp", servers.value.map((s) => ({
+      value: s.name,
+      label: s.enabled ? s.name : `${s.name} (disabled)`,
+      title: s.error || s.status,
+    })), new Set());
+    setAgentCreateNote("agent-mcp-note", servers.value.length ? "" : "No MCP servers are configured in Loom.");
+  } else {
+    setAgentCreateNote("agent-mcp-note", `Could not load MCP servers: ${errText(servers.reason)}`);
+  }
+
+  if (patterns.status === "fulfilled") {
+    const rows = normalizePatterns(patterns.value);
+    renderAgentChecklist("agent-pattern-list", rows.map((p) => ({
+      value: p.name,
+      label: p.domain ? `${p.name} (${p.domain})` : p.name,
+      title: p.description,
+    })), new Set());
+    setAgentCreateNote("agent-patterns-note", rows.length ? "" : "Loom has no patterns loaded.");
+  } else {
+    setAgentCreateNote("agent-patterns-note", `Could not load patterns: ${errText(patterns.reason)}`);
+  }
+
+  const results = [presets, providers, models, tools, servers, patterns];
+  if (results.every((r) => r.status === "rejected")) {
+    const offline = agentCreateField<HTMLElement>("agent-create-offline");
+    offline.textContent = "Local Loom is not reachable, so the pickers are empty. You can still type or paste a config below.";
+    offline.hidden = false;
+  }
+  syncAgentConfigFromPickers();
 }
 
 async function describeAgent() {
@@ -4814,7 +5004,8 @@ async function describeAgent() {
   try {
     const prompt = [
       "You are the Weaver meta-agent. Produce a Loom agent configuration as a single JSON object",
-      "for this description. Include at minimum: name, description, model, and tools.",
+      "for this description. Use only these AgentConfig fields: name, description, system_prompt,",
+      "llm { provider, model }, tools { builtin: [tool names] }. Name is required.",
       "Answer with the JSON object only, no prose.",
       "",
       `Description: ${describe}`,
@@ -4833,6 +5024,7 @@ async function describeAgent() {
     const match = reply.text.match(/\{[\s\S]*\}/);
     if (!match) throw new Error("The Weaver's reply had no JSON config to prefill.");
     ($("#agent-config") as HTMLTextAreaElement).value = JSON.stringify(JSON.parse(match[0]), null, 2);
+    setAgentConfigManual(true);
     err.textContent = "Config proposed — review it, then create the agent.";
   } catch (e) {
     err.textContent = `Could not build a config: ${e instanceof Error ? e.message : String(e)}`;
@@ -4848,6 +5040,11 @@ async function submitAgentCreate() {
     config = JSON.parse(raw) as Record<string, unknown>;
   } catch {
     err.textContent = "The config is not valid JSON.";
+    err.hidden = false;
+    return;
+  }
+  if (typeof config.name !== "string" || !config.name.trim()) {
+    err.textContent = "The agent needs a name.";
     err.hidden = false;
     return;
   }

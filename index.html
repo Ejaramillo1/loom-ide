@@ -494,13 +494,51 @@
       </div>
     </dialog>
     <dialog id="agent-create-dialog" class="app-help-dialog" aria-labelledby="agent-create-title">      <h2 id="agent-create-title">Create agent</h2>
-      <p>Describe the agent, and the Weaver proposes a config for your review — or paste a config (or choose a preset) directly.</p>
-      <label for="agent-describe">Describe the agent</label>
-      <textarea id="agent-describe" rows="3" spellcheck="false" placeholder="An agent that reviews markdown notes and proposes links…"></textarea>
-      <button id="agent-describe-btn" class="btn ghost" type="button">Describe → build config</button>
-      <label for="agent-preset">Or start from a preset</label>
-      <select id="agent-preset"><option value="">No preset</option></select>
-      <label for="agent-config">Agent config (JSON)</label>
+      <p>Start from a preset and pick a model, tools and skills from your local Loom — or describe the agent for the Weaver, or paste a config directly.</p>
+      <p id="agent-create-offline" class="agent-create-note" role="status" hidden></p>
+      <label for="agent-preset">Start from</label>
+      <select id="agent-preset"><option value="">Scratch (no preset)</option></select>
+      <p id="agent-preset-note" class="agent-create-note"></p>
+      <label for="agent-name">Name</label>
+      <input id="agent-name" type="text" spellcheck="false" autocomplete="off" placeholder="notes_linker" />
+      <label for="agent-description">Description</label>
+      <input id="agent-description" type="text" autocomplete="off" />
+      <label for="agent-system-prompt">System prompt</label>
+      <textarea id="agent-system-prompt" rows="3" placeholder="You review markdown notes and propose links…"></textarea>
+      <label for="agent-provider">Provider</label>
+      <select id="agent-provider"><option value="">Server default</option></select>
+      <p id="agent-provider-note" class="agent-create-note"></p>
+      <label for="agent-model">Model</label>
+      <select id="agent-model"><option value="">Server default</option></select>
+      <p id="agent-model-note" class="agent-create-note"></p>
+      <fieldset class="agent-create-picks">
+        <legend>Tools</legend>
+        <div id="agent-tools" class="agent-create-checklist"></div>
+        <p id="agent-tools-note" class="agent-create-note"></p>
+      </fieldset>
+      <fieldset class="agent-create-picks">
+        <legend>MCP servers</legend>
+        <div id="agent-mcp" class="agent-create-checklist"></div>
+        <p id="agent-mcp-note" class="agent-create-note"></p>
+      </fieldset>
+      <label for="agent-skills">Skills (names, comma-separated)</label>
+      <input id="agent-skills" type="text" spellcheck="false" autocomplete="off" />
+      <p class="agent-create-note">Local Loom has no skills list over HTTP, so type the skill names to enable.</p>
+      <fieldset class="agent-create-picks">
+        <legend>Patterns</legend>
+        <div id="agent-pattern-list" class="agent-create-checklist"></div>
+        <p id="agent-patterns-note" class="agent-create-note"></p>
+        <label class="agent-create-check"><input id="agent-patterns" type="checkbox" checked /> Let Loom inject matching patterns</label>
+        <p class="agent-create-note">Local Loom has no per-agent pattern list: picks are saved in the agent's metadata and turn pattern injection on, and Loom still chooses the matching patterns each turn.</p>
+      </fieldset>
+      <details class="agent-create-weaver">
+        <summary>Or describe the agent for the Weaver</summary>
+        <label for="agent-describe">Describe the agent</label>
+        <textarea id="agent-describe" rows="3" spellcheck="false" placeholder="An agent that reviews markdown notes and proposes links…"></textarea>
+        <button id="agent-describe-btn" class="btn ghost" type="button">Describe → build config</button>
+      </details>
+      <label for="agent-config">Agent config (JSON) — the pickers fill this in; edit it freely before creating</label>
+      <p id="agent-config-note" class="agent-create-note" hidden>Edited by hand — the pickers no longer change it. <button id="agent-config-rebuild" class="btn ghost" type="button">Rebuild from pickers</button></p>
       <textarea id="agent-config" class="agent-config" rows="10" spellcheck="false"></textarea>
       <p id="agent-create-error" class="file-create-error" role="alert" hidden></p>
       <div class="file-create-buttons">
