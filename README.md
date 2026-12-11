@@ -154,6 +154,13 @@ verification commands.
 - **Context:** local experiment decisions awaiting attention, plus server session,
   agent, tool, model/provider, configuration, storage and artifact statistics when
   available. The unsupported Collaboration section is no longer present.
+- **Imported traces:** in Knowledge → Graph → Sources, enter an imported archive
+  directory containing `traces.jsonl` and choose **Save imported archive**.
+  The app copies the archive and any `manifest.json` into its own data directory,
+  selects `archive` for trace details, and leaves the original unchanged. Saving
+  the same archive again is safe, and interrupted copies are retained when a
+  retry creates a fresh attempt. A different saved archive is not overwritten.
+  This is recorded history, not a live trace feed.
 
 The shell has header/main/footer rows and intentional scroll regions. At 1440px
 and above the supporting pane can be inline; below that it becomes a drawer.

@@ -145,7 +145,7 @@ pub fn write_text(root: &Path, path: &str, content: &str, original: &str) -> Res
     atomic_write(&path, content.as_bytes(), Some(permissions))
 }
 
-fn atomic_write(
+pub(crate) fn atomic_write(
     path: &Path,
     bytes: &[u8],
     permissions: Option<fs::Permissions>,

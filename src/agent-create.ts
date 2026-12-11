@@ -143,6 +143,32 @@ export function parseSkillNames(text: string): string[] {
   return [...new Set(text.split(/[,\n]/).map((s) => s.trim()).filter(Boolean))];
 }
 
+export interface ChecklistRow {
+  value: string;
+  label: string;
+  title?: string;
+  detail?: string;
+}
+
+/// Rows for Create agent → Tools, the one place registered tools are browsed.
+/// Each tool shows its description; preset tools Loom did not list are kept
+/// (marked) so the preset is honored.
+export function toolChecklistRows(catalog: { name: string; description?: string }[], checked: Iterable<string>): ChecklistRow[] {
+  const rows: ChecklistRow[] = [];
+  for (const tool of catalog) {
+    const name = tool.name?.trim();
+    if (!name || rows.some((r) => r.value === name)) continue;
+    const detail = tool.description?.trim() ?? "";
+    rows.push(detail ? { value: name, label: name, title: detail, detail } : { value: name, label: name });
+  }
+  for (const name of checked) {
+    if (!rows.some((r) => r.value === name)) {
+      rows.push({ value: name, label: `${name} (from preset)`, detail: "Loom did not list this tool; the preset asks for it." });
+    }
+  }
+  return rows;
+}
+
 function compact(obj: Raw): Raw {
   for (const key of Object.keys(obj)) {
     if (obj[key] === undefined) delete obj[key];

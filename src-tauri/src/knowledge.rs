@@ -265,9 +265,19 @@ fn atomic(root: &Path, relative: &str, content: &str) -> Result<(), String> {
     file.sync_all().map_err(err)?;
     reject_symlinks(&path)?;
     fs::rename(temp, &path).map_err(err)?;
-    fs::File::open(parent)
-        .and_then(|d| d.sync_all())
-        .map_err(err)
+    sync_dir(parent)
+}
+/// Persist the rename in the parent directory. Unix needs an fsync on the
+/// directory; Windows cannot open a directory with `File::open` (it fails
+/// with "Access is denied", os error 5) and NTFS journals the rename itself,
+/// so there is nothing to sync there.
+#[cfg(unix)]
+fn sync_dir(dir: &Path) -> Result<(), String> {
+    fs::File::open(dir).and_then(|d| d.sync_all()).map_err(err)
+}
+#[cfg(not(unix))]
+fn sync_dir(_dir: &Path) -> Result<(), String> {
+    Ok(())
 }
 fn valid_id(id: &str) -> bool {
     !id.is_empty()
@@ -1166,6 +1176,33 @@ mod tests {
             &v.revision.clone(),
         )
         .unwrap()
+    }
+    // Regression: on Windows the post-rename directory sync failed with
+    // "Access is denied" (os error 5), so Sync from Loom stopped after 0 notes
+    // and the leftover journal then made every vault open fail.
+    #[test]
+    fn atomic_writes_and_journal_replay_succeed_on_this_platform() {
+        let v = vault();
+        atomic(&v.root, ".loom/probe.json", "one").unwrap();
+        atomic(&v.root, ".loom/probe.json", "two").unwrap();
+        assert_eq!(
+            fs::read_to_string(v.root.join(".loom/probe.json")).unwrap(),
+            "two"
+        );
+        let tx = Transaction {
+            guarded: false,
+            writes: vec![WriteOp {
+                path: LEDGER.into(),
+                content: json(&Ledger::default()).unwrap(),
+                before: None,
+            }],
+        };
+        atomic(&v.root, PENDING, &json(&tx).unwrap()).unwrap();
+        Vault::open(v.root.clone()).unwrap();
+        assert_eq!(
+            fs::read_to_string(v.root.join(LEDGER)).unwrap(),
+            json(&Ledger::default()).unwrap()
+        );
     }
     #[test]
     fn create_save_search_history_and_provenance() {

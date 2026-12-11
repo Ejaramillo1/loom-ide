@@ -184,7 +184,7 @@ async function shell(stubs: ChatStubs = defaultStubs()) {
     "sessions", "workItems", "selectedWorkId", "selectedSessionId", "selectedAgentId", "activeIntentId",
     "UNASSIGNED_KEY", "CHAT_DRAFT_KEY",
     "setLoomReachable", "setSphereState", "renderStatusPill", "isLoomConnectionError",
-    "addChatError", "addChatMessage", "cacheChatMessage",
+    "addChatError", "addChatMessage", "cacheChatMessage", "setReplyText",
     "refreshSessions", "refreshAgents", "setWorkSession",
     "renderWorkList", "renderSessionBar", "loadWorkArtifacts",
     "getLoomStatus", "answerClarification", "buildChatContext", "expandChatOnReply", "cancelLoomStream",
@@ -194,10 +194,10 @@ async function shell(stubs: ChatStubs = defaultStubs()) {
     document, window, (sel: string) => node(sel.slice(1)), localStorage,
     false, false, "idle",
     0, null, null,
-    [], [], null, null, null, null,
+    [], [], null, "sess-1", null, null,
     "__unassigned", "draft-key",
     stubs.setLoomReachable, stubs.setSphereState, stubs.renderStatusPill, stubs.isLoomConnectionError,
-    stubs.addChatError, stubs.addChatMessage, stubs.cacheChatMessage,
+    stubs.addChatError, stubs.addChatMessage, stubs.cacheChatMessage, (bubble: any, text: string) => { bubble.textContent = text; },
     stubs.refreshSessions, stubs.refreshAgents, stubs.setWorkSession,
     stubs.renderWorkList, stubs.renderSessionBar, stubs.loadWorkArtifacts,
     stubs.getLoomStatus, stubs.answerClarification, stubs.buildChatContext, stubs.expandChatOnReply, cancelLoomStream,
@@ -375,7 +375,7 @@ it("without a captured session, completion reports the missing identity instead 
     return new Promise<void>(() => {});
   });
   const { api } = await shell(stubs);
-
+  api.setSelectedSessionId(null);
   void api.sendChat("hello");
   api.handleStreamEvent({ requestId: sends[0], kind: "done" });
   await tick();
@@ -589,7 +589,7 @@ it("passes the active intent's budget to the unary fallback path (W-1)", async (
   void api.sendChat("hello");
   await tick();
   expect(stubs.askLoom).toHaveBeenCalledWith(
-    "hello", undefined, undefined, expect.anything(), 3, 90, "w1", "i1",
+    "hello", "sess-1", undefined, expect.anything(), 3, 90, "w1", "i1",
   );
 });
 

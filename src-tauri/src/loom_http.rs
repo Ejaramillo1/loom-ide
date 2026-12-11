@@ -1038,3 +1038,244 @@ pub async fn session_resolve_gap(session_id: String) -> Result<Value, String> {
     )
     .await
 }
+
+// ---------------------------------------------------------------------------
+// Session lineage (POST /v1/sessions:lookupLineage)
+//
+// Only a recorded parent is a relationship. NO_PARENT_RECORDED is not proof of
+// a root, UNAVAILABLE means missing or inaccessible, and an older Loom without
+// the endpoint reports `supported: false` instead of any status.
+// ---------------------------------------------------------------------------
+
+/// Loom accepts 1–200 session IDs per lookup, each at most 512 bytes.
+pub const LINEAGE_BATCH: usize = 200;
+pub const LINEAGE_ID_MAX: usize = 512;
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LineageStatus {
+    ParentRecorded,
+    NoParentRecorded,
+    Unavailable,
+    /// Unspecified, unknown, or a parent status without a parent ID.
+    Unrecognized,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct SessionLineageRecord {
+    pub session_id: String,
+    pub status: LineageStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent_session_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct SessionLineageLookup {
+    /// False when the connected Loom has no lineage endpoint (older server).
+    pub supported: bool,
+    pub records: Vec<SessionLineageRecord>,
+    /// IDs never sent: empty or longer than Loom accepts.
+    pub rejected: Vec<String>,
+    /// IDs without an answer because their batch (or an earlier one) failed.
+    pub failed: Vec<String>,
+    pub error: Option<String>,
+}
+
+/// Unique, valid IDs in first-seen order, split into request-sized batches.
+pub(crate) fn lineage_batches(ids: &[String]) -> (Vec<Vec<String>>, Vec<String>) {
+    let mut seen = std::collections::HashSet::new();
+    let mut valid = Vec::new();
+    let mut rejected = Vec::new();
+    for id in ids {
+        if !seen.insert(id.as_str()) {
+            continue;
+        }
+        if id.trim().is_empty() || id.len() > LINEAGE_ID_MAX {
+            rejected.push(id.clone());
+        } else {
+            valid.push(id.clone());
+        }
+    }
+    let batches = valid.chunks(LINEAGE_BATCH).map(|c| c.to_vec()).collect();
+    (batches, rejected)
+}
+
+fn parse_lineage_status(value: Option<&Value>) -> LineageStatus {
+    match value {
+        Some(Value::String(s)) => match s.as_str() {
+            "STATUS_PARENT_RECORDED" => LineageStatus::ParentRecorded,
+            "STATUS_NO_PARENT_RECORDED" => LineageStatus::NoParentRecorded,
+            "STATUS_UNAVAILABLE" => LineageStatus::Unavailable,
+            _ => LineageStatus::Unrecognized,
+        },
+        Some(Value::Number(n)) => match n.as_i64() {
+            Some(1) => LineageStatus::ParentRecorded,
+            Some(2) => LineageStatus::NoParentRecorded,
+            Some(3) => LineageStatus::Unavailable,
+            _ => LineageStatus::Unrecognized,
+        },
+        _ => LineageStatus::Unrecognized,
+    }
+}
+
+/// One record per requested ID, in request order; anything else is rejected
+/// rather than matched up by guesswork.
+pub(crate) fn parse_lineage_batch(
+    requested: &[String],
+    value: &Value,
+) -> Result<Vec<SessionLineageRecord>, String> {
+    let rows = value
+        .get("sessions")
+        .and_then(|v| v.as_array())
+        .ok_or("Lineage response has no sessions list.")?;
+    if rows.len() != requested.len() {
+        return Err(format!(
+            "Lineage response has {} records for {} requested sessions.",
+            rows.len(),
+            requested.len()
+        ));
+    }
+    let text = |row: &Value, a: &str, b: &str| {
+        row.get(a)
+            .or_else(|| row.get(b))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string()
+    };
+    requested
+        .iter()
+        .zip(rows)
+        .map(|(id, row)| {
+            if text(row, "sessionId", "session_id") != *id {
+                return Err(format!("Lineage response is out of request order at {id}."));
+            }
+            let parent = text(row, "parentSessionId", "parent_session_id");
+            let status = parse_lineage_status(row.get("status"));
+            Ok(match status {
+                LineageStatus::ParentRecorded if !parent.is_empty() => SessionLineageRecord {
+                    session_id: id.clone(),
+                    status,
+                    parent_session_id: Some(parent),
+                },
+                LineageStatus::ParentRecorded => SessionLineageRecord {
+                    session_id: id.clone(),
+                    status: LineageStatus::Unrecognized,
+                    parent_session_id: None,
+                },
+                status => SessionLineageRecord {
+                    session_id: id.clone(),
+                    status,
+                    parent_session_id: None,
+                },
+            })
+        })
+        .collect()
+}
+
+/// A Loom built before the lineage endpoint answers with no route.
+pub(crate) fn lineage_unsupported(err: &str) -> bool {
+    ["404", "405", "501"]
+        .iter()
+        .any(|code| err.starts_with(&format!("Loom returned HTTP {code}")))
+}
+
+#[tauri::command]
+pub async fn session_lineage_lookup(
+    session_ids: Vec<String>,
+) -> Result<SessionLineageLookup, String> {
+    let (batches, rejected) = lineage_batches(&session_ids);
+    let mut out = SessionLineageLookup {
+        supported: true,
+        records: Vec::new(),
+        rejected,
+        failed: Vec::new(),
+        error: None,
+    };
+    for (i, batch) in batches.iter().enumerate() {
+        let result = loom_send(
+            "POST",
+            "/v1/sessions:lookupLineage".into(),
+            Some(serde_json::json!({ "sessionIds": batch })),
+        )
+        .await
+        .and_then(|value| parse_lineage_batch(batch, &value));
+        match result {
+            Ok(records) => out.records.extend(records),
+            Err(e) => {
+                out.supported = !lineage_unsupported(&e);
+                out.error = Some(e);
+                out.failed = batches[i..].concat();
+                break;
+            }
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn ids(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn lineage_batches_dedupe_reject_and_bound() {
+        let mut list: Vec<String> = (0..450).map(|i| format!("s{i}")).collect();
+        list.push("s3".into());
+        list.push(" ".into());
+        list.push("x".repeat(LINEAGE_ID_MAX + 1));
+        let (batches, rejected) = lineage_batches(&list);
+        assert_eq!(
+            batches.iter().map(Vec::len).collect::<Vec<_>>(),
+            vec![200, 200, 50]
+        );
+        assert_eq!(batches[0][0], "s0");
+        assert_eq!(batches[2][49], "s449");
+        assert_eq!(rejected.len(), 2);
+    }
+
+    #[test]
+    fn parse_lineage_keeps_the_three_states_distinct() {
+        let req = ids(&["a", "b", "c", "d"]);
+        let body = json!({ "sessions": [
+            { "sessionId": "a", "status": "STATUS_PARENT_RECORDED", "parentSessionId": "p" },
+            { "sessionId": "b", "status": "STATUS_NO_PARENT_RECORDED" },
+            { "sessionId": "c", "status": 3 },
+            { "sessionId": "d", "status": "STATUS_PARENT_RECORDED" },
+        ]});
+        let rows = parse_lineage_batch(&req, &body).unwrap();
+        assert_eq!(rows[0].status, LineageStatus::ParentRecorded);
+        assert_eq!(rows[0].parent_session_id.as_deref(), Some("p"));
+        assert_eq!(rows[1].status, LineageStatus::NoParentRecorded);
+        assert_eq!(rows[1].parent_session_id, None);
+        assert_eq!(rows[2].status, LineageStatus::Unavailable);
+        // A parent status without a parent ID is not an edge.
+        assert_eq!(rows[3].status, LineageStatus::Unrecognized);
+        assert_eq!(rows[3].parent_session_id, None);
+    }
+
+    #[test]
+    fn parse_lineage_rejects_misaligned_responses() {
+        let req = ids(&["a", "b"]);
+        let swapped = json!({ "sessions": [
+            { "sessionId": "b", "status": "STATUS_NO_PARENT_RECORDED" },
+            { "sessionId": "a", "status": "STATUS_NO_PARENT_RECORDED" },
+        ]});
+        assert!(parse_lineage_batch(&req, &swapped).is_err());
+        assert!(parse_lineage_batch(&req, &json!({ "sessions": [] })).is_err());
+        assert!(parse_lineage_batch(&req, &json!({})).is_err());
+    }
+
+    #[test]
+    fn older_loom_without_the_route_is_unsupported_not_an_error_state() {
+        assert!(lineage_unsupported("Loom returned HTTP 404: Not Found"));
+        assert!(lineage_unsupported(
+            "Loom returned HTTP 501: Not Implemented"
+        ));
+        assert!(!lineage_unsupported("Loom returned HTTP 500: boom"));
+        assert!(!lineage_unsupported("Connection refused"));
+    }
+}

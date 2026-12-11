@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { buildAgentConfig, normalizePatterns, normalizePresets, parseSkillNames, type AgentCreateForm } from "./agent-create";
+import { buildAgentConfig, normalizePatterns, normalizePresets, parseSkillNames, toolChecklistRows, type AgentCreateForm } from "./agent-create";
 
 // Shape returned by local Loom's GET /v1/presets/agents (grpc-gateway camelCase).
 const livePresets = [
@@ -119,4 +119,17 @@ it("normalizePatterns keeps named entries, dedupes and sorts by name", () => {
 
 it("parseSkillNames splits on commas and newlines without blanks or duplicates", () => {
   expect(parseSkillNames(" sql, docs\n\nsql ,")).toEqual(["sql", "docs"]);
+});
+
+it("toolChecklistRows lists Loom tools with descriptions and marks preset-only tools", () => {
+  expect(toolChecklistRows([
+    { name: "shell_execute", description: "Run a shell command" },
+    { name: "web_search" },
+    { name: "shell_execute", description: "dup" },
+    { name: "  " },
+  ], ["web_search", "legacy_tool"])).toEqual([
+    { value: "shell_execute", label: "shell_execute", title: "Run a shell command", detail: "Run a shell command" },
+    { value: "web_search", label: "web_search" },
+    { value: "legacy_tool", label: "legacy_tool (from preset)", detail: "Loom did not list this tool; the preset asks for it." },
+  ]);
 });
