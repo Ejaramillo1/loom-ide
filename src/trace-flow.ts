@@ -98,7 +98,7 @@ export interface Flow {
   level: FlowLevel;
   /** The stop that shows each span (a folded group for hidden spans). */
   owner: Map<string, string>;
-  /** Recorded parent of each span. */
+  /** In-trace parent used for layout; missing, invalid, and cyclic ancestry is omitted. */
   parents: Map<string, string | undefined>;
   /** Failed span IDs in start order. */
   failed: string[];
@@ -439,7 +439,7 @@ export function buildFlow(trace: Trace, expanded: ReadonlySet<string> = new Set(
 
   // Lay out: optional Input, the main line, optional Output.
   const outer = hierarchySpine.find((s) => s.attributes?.["input.value"] !== undefined);
-  const last = [...hierarchySpine].reverse().find((s) => s.attributes?.["output.value"] !== undefined);
+  const last = [...hierarchySpine].reverse().find((s) => s.attributes?.["output.value"] !== undefined && !hasResult(s));
   let col = 0, prev: string | null = null, prevSpan: string | null = null;
   const link = (id: string, rel: FlowRel) => { if (prev) edges.push({ from: prev, to: id, kind: "sequence", rel }); prev = id; };
   if (outer) { link(add({ id: "input", kind: "input", type: "input", label: "Input", name: "input.value", status: outer.status, span: outer, col, row: 0 }), "data"); col++; }
@@ -449,6 +449,14 @@ export function buildFlow(trace: Trace, expanded: ReadonlySet<string> = new Set(
     const id = spanNode(s, col, 0);
     link(id, prevSpan === null ? (outer?.id === s.id ? "data" : "order") : relOf(prevSpan, s.id));
     prevSpan = s.id;
+    if (hasResult(s)) {
+      const resultId = add({
+        id: `result:${s.id}`, kind: "result", type: "result", label: "Result", name: "output.value",
+        status: s.status, span: s, ending: consumed.has(s.id) ? "consumed" : "consumer-unknown", col: col + 1, row: 0,
+      });
+      edges.push({ from: id, to: resultId, kind: "result", rel: "data" });
+      take(0, col + 1, col + 1);
+    }
     let side: 1 | -1 = 1;
     for (const it of [...items(branches.get(s.id) ?? []), ...handles(branches.get(s.id) ?? [])]) {
       const a = col + 1, b = col + reach(it);
@@ -460,7 +468,7 @@ export function buildFlow(trace: Trace, expanded: ReadonlySet<string> = new Set(
       const target = it.kind === "span" ? it.span.id : it.members[0].id;
       edges.push({ from: id, to: placeItem(it, a, r, realParent && realParent !== s.id ? byId.get(realParent)?.name : undefined), kind: "branch", rel: relOf(s.id, target) });
     }
-    col++;
+    col += hasResult(s) ? 2 : 1;
   }
   // Output carries the last recorded output.value; from any later stop the connector is placement only.
   if (last) link(add({ id: "output", kind: "output", type: "input", label: "Recorded output", name: "output.value", status: last.status, span: last, ending: "consumer-unknown", col, row: 0 }), prev === `span:${last.id}` ? "data" : "order");
