@@ -123,6 +123,7 @@ import {
   deleteSession,
   resumeSession,
   getTrace,
+  captureLiveTrace,
   switchModel,
   listLoomBoards,
   createLoomBoard,
@@ -5479,7 +5480,7 @@ async function mountTraceExplorer(body: HTMLElement, traceId: string, source: st
     ["Session", trace.session_id || "(none)"],
     ["Span time sum", typeof trace.total_duration_ms === "number" ? `${trace.total_duration_ms} ms` : "not recorded"],
     ["Spans", String(trace.spans?.length ?? 0)],
-    ["Read from", source ? `${source} (trace source)` : "Connected Loom"],
+    ["Read from", trace.read_from || (source ? `${source} (trace source)` : "Connected Loom")],
   ];
   for (const [label, value] of rows) {
     const dt = document.createElement("dt");
@@ -7055,6 +7056,8 @@ async function sendChatUnary(
       costSource: typeof reply.cost_usd === "number" ? "unary weave response" : undefined,
       traceId: reply.trace_id ?? null,
     });
+    // Keep the turn's trace beyond Loom's in-memory store (best-effort).
+    if (reply.trace_id) void captureLiveTrace(reply.trace_id).catch(() => undefined);
     // Refresh agent activity: the answering agent's counters just changed.
     await refreshAgents();
     // Adopt the session the server reports (it may have auto-created one)
