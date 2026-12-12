@@ -10,7 +10,7 @@ import { svgNode } from "./knowledge";
 import { buildGraphModel, COL_GAP, filterModel, layoutModel, lineageStates, neighbourhood, NODE_H, NODE_W, PAD, ROW_GAP, scopeKey, type GraphKind, type GraphModel, type GraphNode, type GraphScope, type LineageState, type Placed } from "./knowledge-graph-model";
 import { exactIndexedTrace, experimentReference, formatRecordedDuration, formatTraceNodeDuration, formatTraceStart, formatTraceSumDuration, liveTraceSessionId, lookupIndexedTrace, normalizeTraceSource, recordedTraceDurationUs, recordedTraceScope, TRACE_SOURCE_KEY } from "./trace-browser";
 import { conversationTurns, historyExtras, toolCallFacts, toolResultView, turnCostLabel } from "./session-conversation";
-import { buildFlow, discloseFlow, FLOW_COL, FLOW_LEVEL_LABEL, FLOW_ROW, FLOW_TYPE_LABEL, flowRelated, flowRootSpan, hiddenBy, recordedParent, revealFlowPath, spanCategorySource, type Flow, type FlowDisclosure, type FlowEdge, type FlowEnding, type FlowLevel, type FlowNode, type FlowType } from "./trace-flow";
+import { buildFlow, discloseFlow, disconnectedRootIds, FLOW_COL, FLOW_LEVEL_LABEL, FLOW_ROW, FLOW_TYPE_LABEL, flowRelated, flowRootSpan, hiddenBy, recordedParent, revealFlowPath, spanCategorySource, type Flow, type FlowDisclosure, type FlowEdge, type FlowEnding, type FlowLevel, type FlowNode, type FlowType } from "./trace-flow";
 import { semanticInspector } from "./span-inspector-view";
 import { queuePersistenceRelations, semanticLabel, toolRelations, type Relation } from "./span-semantics";
 import { DRAG_THRESHOLD, centreOn, clampPan, fitView, panBy, viewBoxOf, zoomAt, type PanZoom } from "./viewbox";
@@ -1503,6 +1503,12 @@ export function createKnowledgeGraph(deps: KnowledgeGraphDeps) {
       if (root) fact("Started", formatTraceStart(root.start_time_us));
       fact("Span time sum", formatTraceSumDuration(recordedTraceDurationUs(data)));
       fact("Spans", (flow?.spans ?? 0).toLocaleString());
+      if (flow?.duplicates.length) {
+        const shown = flow.duplicates.slice(0, 3).join(", ");
+        fact("Duplicate span records", `${flow.duplicates.length} ignored, first occurrence shown${shown ? `: ${shown}` : ""}${flow.duplicates.length > 3 ? ` (+${flow.duplicates.length - 3} more)` : ""}`);
+      }
+      const otherRoots = flow ? disconnectedRootIds(flow, root?.id) : [];
+      if (otherRoots.length) fact("Disconnected roots", `${otherRoots.length} with no recorded parent — Expand all shows them as separate roots`);
       fact("Active stops", (flow?.nodes.length ?? 0).toLocaleString());
       if (flow?.errors) fact("Failed spans", String(flow.errors));
       fact("Experiment reference", experimentReference(trace!.info));

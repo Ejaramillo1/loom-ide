@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import type { HistoryMessage, Trace, TraceSpan } from "./api";
-import { buildFlow, classifySpan, discloseFlow, flowRelated, flowRootSpan, hiddenBy, recordedParent, revealFlowPath, spanCategorySource } from "./trace-flow";
+import { buildFlow, classifySpan, discloseFlow, disconnectedRootIds, flowRelated, flowRootSpan, hiddenBy, recordedParent, revealFlowPath, spanCategorySource } from "./trace-flow";
 import { conversationTurns, historyExtras, prettyJson, sessionCostTotal, sessionLabel, toolCallFacts, toolResultView, turnCostLabel } from "./session-conversation";
 
 let t = 0;
@@ -219,6 +219,46 @@ describe("buildFlow", () => {
     expect(absent.nodes.map((n) => n.id)).not.toContain("output");
   });
 
+  it("dedupes repeated span IDs by identity and reports them instead of silently dropping them", () => {
+    t = 0;
+    const first = span("dup", "", "agent.chat");
+    const second = { ...span("dup", "other", "llm.call"), status: "error" };
+    const flow = buildFlow(trace([first, second, span("other", "", "agent.chat")]), new Set(), "all");
+    expect(flow.duplicates).toEqual(["dup"]);
+    expect(flow.spans).toBe(2);
+    expect(flow.nodes.filter((n) => n.id === "span:dup")).toHaveLength(1);
+    // The first occurrence wins: the dropped copy's parent and error status do not leak in.
+    expect(flow.parents.get("dup")).toBeUndefined();
+    expect(flow.errors).toBe(0);
+    expect(buildFlow(trace([span("a", "", "agent.chat")]), new Set(), "all").duplicates).toEqual([]);
+  });
+
+  it("names disconnected roots other than the main one, so the summary can point at them", () => {
+    t = 0;
+    const root = span("root", "", "agent.chat");
+    const orphan = span("orphan", "missing", "agent.chat");
+    const a = span("a", "b", "agent.chat");
+    const b = span("b", "a", "llm.call");
+    const data = trace([root, orphan, a, b]);
+    const flow = buildFlow(data, new Set(), "all");
+    expect(disconnectedRootIds(flow, flowRootSpan(data, flow)?.id)).toEqual(["orphan", "a", "b"]);
+    expect(disconnectedRootIds(flow, undefined)).toEqual(["root", "orphan", "a", "b"]);
+    expect(disconnectedRootIds(buildFlow(trace([root]), new Set(), "all"), "root")).toEqual([]);
+  });
+
+  it("names a cut recorded parent on a spine stop, the way branch stops already do", () => {
+    t = 0;
+    const a = span("a", "b", "agent.chat");
+    const b = span("b", "a", "llm.call");
+    const flow = buildFlow(trace([a, b]), new Set(), "all");
+    expect(flow.nodes.find((n) => n.id === "span:a")?.parentName).toBe("llm.call");
+    expect(flow.nodes.find((n) => n.id === "span:b")?.parentName).toBe("agent.chat");
+    // A missing parent has no name to show; an ordinary root has no cut parent.
+    const orphan = buildFlow(trace([span("orphan", "gone", "agent.chat"), span("root", "", "agent.chat")]), new Set(), "all");
+    expect(orphan.nodes.find((n) => n.id === "span:orphan")?.parentName).toBeUndefined();
+    expect(orphan.nodes.find((n) => n.id === "span:root")?.parentName).toBeUndefined();
+  });
+
   it("distinguishes recorded parents from missing, absent, and invalid parents", () => {
     const orphan = span("orphan", "outside", "agent.chat");
     const root = span("root", "", "agent.chat");
@@ -322,6 +362,16 @@ describe("buildFlow", () => {
         expect(flow.edges).toContainEqual(expect.objectContaining({ from: `span:${parent}`, to: `span:${childId}`, rel: "contains" }));
       }
     }
+  });
+
+  it("orders equal start times by the server's recorded span order, not by span ID", () => {
+    t = 0;
+    const root = { ...span("z-root", "", "agent.chat"), start_time_us: 10 };
+    const child = { ...span("a-child", "z-root", "llm.call"), start_time_us: 10 };
+    const other = { ...span("m-other", "z-root", "llm.call"), start_time_us: 10 };
+    const flow = buildFlow(trace([root, child, other]), new Set(), "all");
+    const spine = flow.nodes.filter((n) => n.row === 0 && n.kind === "span").sort((a, b) => a.col - b.col);
+    expect(spine.map((n) => n.span!.id)).toEqual(["z-root", "a-child", "m-other"]);
   });
 
   it("keeps the recorded root in the trace summary even when a tied child sorts first", () => {

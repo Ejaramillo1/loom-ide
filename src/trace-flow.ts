@@ -92,6 +92,8 @@ export interface Flow {
   /** First node on the main line (Input when recorded). */
   start: string | null;
   spans: number;
+  /** Span IDs recorded more than once in the trace; the first occurrence is drawn, later ones ignored. */
+  duplicates: string[];
   errors: number;
   status: "failed" | "no-errors";
   minRow: number; maxRow: number; cols: number;
@@ -242,7 +244,16 @@ export function buildFlow(trace: Trace, expanded: ReadonlySet<string> = new Set(
   const all = [...(trace.spans ?? [])];
   if (trace.root_span && !all.some((s) => s.id === trace.root_span!.id)) all.unshift(trace.root_span);
   const byId = new Map<string, TraceSpan>();
-  for (const s of all) if (!byId.has(s.id)) byId.set(s.id, s);
+  const duplicateIds = new Set<string>();
+  for (const s of all) {
+    if (byId.has(s.id)) { duplicateIds.add(s.id); continue; }
+    byId.set(s.id, s);
+  }
+  const duplicates = [...duplicateIds];
+  // The server lists spans in recording order (GetTrace returns them
+  // unsorted); for equal start times that order is the only execution
+  // evidence, so ties keep it instead of sorting by span ID.
+  const recordedIndex = new Map([...byId.keys()].map((id, i) => [id, i]));
   const validAncestry = new Map<string, boolean>();
   for (const s of byId.values()) {
     const path: string[] = [], seen = new Set<string>();
@@ -262,7 +273,7 @@ export function buildFlow(trace: Trace, expanded: ReadonlySet<string> = new Set(
     s.id, s.parent_id && byId.has(s.parent_id) && validAncestry.get(s.id) ? s.parent_id : undefined,
   ]));
   const parentOf = (s: TraceSpan): string | undefined => parents.get(s.id);
-  const order = (a: TraceSpan, b: TraceSpan) => a.start_time_us - b.start_time_us || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+  const order = (a: TraceSpan, b: TraceSpan) => a.start_time_us - b.start_time_us || (recordedIndex.get(a.id)! - recordedIndex.get(b.id)!);
   const children = new Map<string | undefined, TraceSpan[]>();
   for (const s of byId.values()) {
     const p = parentOf(s), siblings = children.get(p);
@@ -291,7 +302,7 @@ export function buildFlow(trace: Trace, expanded: ReadonlySet<string> = new Set(
   const owner = new Map<string, string>();
 
   const nodes: FlowNode[] = [], edges: FlowEdge[] = [];
-  const empty = (): Flow => ({ nodes, edges, start: null, spans: byId.size, errors, status: errors ? "failed" : "no-errors", minRow: 0, maxRow: 0, cols: 0, level, owner, parents, failed: failedSpans.map((s) => s.id) });
+  const empty = (): Flow => ({ nodes, edges, start: null, spans: byId.size, duplicates, errors, status: errors ? "failed" : "no-errors", minRow: 0, maxRow: 0, cols: 0, level, owner, parents, failed: failedSpans.map((s) => s.id) });
   const roots = children.get(undefined) ?? [];
   if (!roots.length) return empty();
 
@@ -446,7 +457,12 @@ export function buildFlow(trace: Trace, expanded: ReadonlySet<string> = new Set(
   const start = outer ? "input" : `span:${spine[0].id}`;
   for (const s of spine) {
     take(0, col, col);
-    const id = spanNode(s, col, 0);
+    // A spine stop whose recorded parent was cut (cycle, self-reference,
+    // or an ancestry that never terminates) keeps the parent's name, the
+    // way branch stops already do — the graph itself must say the link
+    // was dropped, not only the inspector's Relationships section.
+    const cutParent = s.parent_id && byId.has(s.parent_id) && !parentOf(s) ? byId.get(s.parent_id)!.name : undefined;
+    const id = spanNode(s, col, 0, cutParent);
     link(id, prevSpan === null ? (outer?.id === s.id ? "data" : "order") : relOf(prevSpan, s.id));
     prevSpan = s.id;
     if (hasResult(s)) {
@@ -502,7 +518,7 @@ export function buildFlow(trace: Trace, expanded: ReadonlySet<string> = new Set(
 
   const rows = nodes.map((n) => n.row);
   return {
-    nodes, edges, start, spans: byId.size, errors,
+    nodes, edges, start, spans: byId.size, duplicates, errors,
     status: errors ? "failed" : "no-errors",
     minRow: Math.min(0, ...rows), maxRow: Math.max(0, ...rows), cols: maxCol + 1,
     level, owner, parents, failed: failedSpans.map((s) => s.id),
@@ -513,6 +529,18 @@ export function buildFlow(trace: Trace, expanded: ReadonlySet<string> = new Set(
 export function hiddenBy(flow: Flow, spanId: string): string | null {
   const o = flow.owner.get(spanId);
   return o && o !== `span:${spanId}` ? o : null;
+}
+
+/**
+ * Roots of the flow other than the main one: spans with no recorded
+ * parent in the layout (orphans, cycle members). They exist in the trace
+ * but stay hidden until the flow is expanded to show disconnected stops,
+ * so the summary names them instead of letting them pass unnoticed.
+ */
+export function disconnectedRootIds(flow: Flow, rootId: string | undefined): string[] {
+  const roots: string[] = [];
+  for (const [id, parent] of flow.parents) if (!parent && id !== rootId) roots.push(id);
+  return roots;
 }
 
 /**

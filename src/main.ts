@@ -5534,7 +5534,10 @@ async function mountTraceExplorer(body: HTMLElement, traceId: string, source: st
   function draw() {
     const model = projectSpans(trace, collapsed);
     if (focus && !model.nodes.some((n) => n.id === focus)) focus = null;
-    graph.update(focusGraph(model, focus), selected, { refit });
+    graph.update(focusGraph(model, focus), selected, {
+      refit,
+      ...(model.duplicates.length ? { note: `${model.duplicates.length} duplicate span record${model.duplicates.length === 1 ? "" : "s"} ignored (first occurrence shown)` } : {}),
+    });
     refit = false;
     const span = spans.find((s) => s.id === selected);
     focusBtn.hidden = !span;
