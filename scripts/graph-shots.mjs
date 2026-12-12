@@ -261,13 +261,20 @@ async function walk(vp, width, height) {
 
   await click(`document.querySelector('.kg-graph [data-node-id="trace:${richest.id}"]')`, 'richest trace', vp);
   await waitFor(`!!document.querySelector('.kg-graph .kg-flow-node')`, 'collapsed trace root');
+  // The stage places its view a few frames after the first stop renders. Give it up to 3 s to bring the root
+  // into the graph, then measure; the rootVisible check below still fails if it never arrives.
+  const settleStart = Date.now();
+  await waitFor(`(() => { const root = document.querySelector('.kg-flow-node:not(.kg-backdrop)')?.getBoundingClientRect(), svg = document.querySelector('.kg-graph')?.getBoundingClientRect();
+    return !!root && !!svg && root.left >= svg.left && root.right <= svg.right && root.top >= svg.top && root.bottom <= svg.bottom; })()`, 'trace root inside the graph', 3000).catch(() => {});
+  const settleMs = Date.now() - settleStart;
   const initial = await evaluate(`({ nodes: document.querySelectorAll('.kg-graph .kg-flow-node:not(.kg-backdrop)').length, backdrop: document.querySelectorAll('.kg-graph .kg-flow-node.kg-backdrop').length,
     backdropEdges: document.querySelectorAll('.kg-flow-edge.kg-backdrop').length, orderEdges: document.querySelectorAll('.kg-flow-edge[data-rel="order"]').length,
     focusableBackdrop: document.querySelectorAll('.kg-flow-node.kg-backdrop:not([tabindex="-1"])').length,
     rootVisible: (() => { const root = document.querySelector('.kg-flow-node:not(.kg-backdrop)')?.getBoundingClientRect(), svg = document.querySelector('.kg-graph')?.getBoundingClientRect();
       return !!root && !!svg && root.left >= svg.left && root.right <= svg.right && root.top >= svg.top && root.bottom <= svg.bottom; })(),
     state: document.querySelector('.kg-graph .kg-flow-node:not(.kg-backdrop)')?.dataset.continuation })`);
-  if (initial.nodes !== 1 || !initial.backdrop || !initial.backdropEdges || initial.orderEdges || initial.focusableBackdrop || !initial.rootVisible || initial.state !== 'collapsed') failures.push(`${vp}/5-default-collapse: ${JSON.stringify(initial)}`);
+  if (initial.nodes !== 1 || !initial.backdrop || !initial.backdropEdges || initial.orderEdges || initial.focusableBackdrop || !initial.rootVisible || initial.state !== 'collapsed') failures.push(`${vp}/5-default-collapse: ${JSON.stringify({ ...initial, settleMs })}`);
+  else console.log(`${vp} 5-default-collapse root in view after ${settleMs} ms`);
   await capture(vp, '5a-default-collapsed', { flow: true });
   await click(`document.querySelector('.kg-graph .kg-flow-node:not(.kg-backdrop)')`, 'root stop', vp);
   const firstLevel = await evaluate(`({ nodes: document.querySelectorAll('.kg-graph .kg-flow-node:not(.kg-backdrop)').length, root: document.querySelector('.kg-graph .kg-flow-node.kg-selected')?.dataset.continuation,
