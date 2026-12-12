@@ -294,10 +294,28 @@ pub struct McpTestResult {
     pub tool_count: i64,
 }
 
+/// The HITL respond endpoint caps the whole request body at 16 KiB
+/// (pkg/server/http.go: handleHumanRequestRespond, maxBodyBytes). A
+/// response longer than that can never be accepted, so it is rejected
+/// here with a plain message instead of a 413 after the round-trip.
+/// The server stays authoritative for bodies near the cap (JSON
+/// overhead counts too); this guard only catches the certainly-too-big.
+pub(crate) fn hitl_response_valid(response: &str) -> Result<(), String> {
+    if response.len() > 16 * 1024 {
+        return Err(
+            "Response is too large for the HITL endpoint (16 KiB limit). Shorten it and try again."
+                .into(),
+        );
+    }
+    Ok(())
+}
+
 /// Answer a stored HITL request (approval hold) over the gateway's
 /// POST /v1/human-requests/{id}:respond — the same store `looms hitl`
 /// resolves. The status vocabulary is validated verbatim (approved /
 /// rejected / responded); anything else is rejected before the network.
+/// The body carries exactly {status, response}: the handler rejects
+/// unknown fields, so nothing else travels.
 #[tauri::command]
 pub async fn respond_human_request(
     request_id: String,
@@ -311,9 +329,12 @@ pub async fn respond_human_request(
     if !matches!(status.as_str(), "approved" | "rejected" | "responded") {
         return Err("Status must be approved, rejected, or responded.".into());
     }
+    let response = response.unwrap_or_default();
+    let response = response.trim().to_string();
+    hitl_response_valid(&response)?;
     let body = serde_json::json!({
         "status": status,
-        "response": response.unwrap_or_default().trim(),
+        "response": response,
     });
     loom_send(
         "POST",
@@ -1037,4 +1058,453 @@ pub async fn session_resolve_gap(session_id: String) -> Result<Value, String> {
         Some(serde_json::json!({})),
     )
     .await
+}
+
+// ---------------------------------------------------------------------------
+// Session lineage (POST /v1/sessions:lookupLineage)
+//
+// Only a recorded parent is a relationship. NO_PARENT_RECORDED is not proof of
+// a root, UNAVAILABLE means missing or inaccessible, and an older Loom without
+// the endpoint reports `supported: false` instead of any status.
+// ---------------------------------------------------------------------------
+
+/// Loom accepts 1–200 session IDs per lookup, each at most 512 bytes.
+pub const LINEAGE_BATCH: usize = 200;
+pub const LINEAGE_ID_MAX: usize = 512;
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LineageStatus {
+    ParentRecorded,
+    NoParentRecorded,
+    Unavailable,
+    /// Unspecified, unknown, or a parent status without a parent ID.
+    Unrecognized,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct SessionLineageRecord {
+    pub session_id: String,
+    pub status: LineageStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent_session_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct SessionLineageLookup {
+    /// False when the connected Loom has no lineage endpoint (older server).
+    pub supported: bool,
+    pub records: Vec<SessionLineageRecord>,
+    /// IDs never sent: empty or longer than Loom accepts.
+    pub rejected: Vec<String>,
+    /// IDs without an answer because their batch (or an earlier one) failed.
+    pub failed: Vec<String>,
+    pub error: Option<String>,
+}
+
+/// Unique, valid IDs in first-seen order, split into request-sized batches.
+pub(crate) fn lineage_batches(ids: &[String]) -> (Vec<Vec<String>>, Vec<String>) {
+    let mut seen = std::collections::HashSet::new();
+    let mut valid = Vec::new();
+    let mut rejected = Vec::new();
+    for id in ids {
+        if !seen.insert(id.as_str()) {
+            continue;
+        }
+        if id.trim().is_empty() || id.len() > LINEAGE_ID_MAX {
+            rejected.push(id.clone());
+        } else {
+            valid.push(id.clone());
+        }
+    }
+    let batches = valid.chunks(LINEAGE_BATCH).map(|c| c.to_vec()).collect();
+    (batches, rejected)
+}
+
+fn parse_lineage_status(value: Option<&Value>) -> LineageStatus {
+    match value {
+        Some(Value::String(s)) => match s.as_str() {
+            "STATUS_PARENT_RECORDED" => LineageStatus::ParentRecorded,
+            "STATUS_NO_PARENT_RECORDED" => LineageStatus::NoParentRecorded,
+            "STATUS_UNAVAILABLE" => LineageStatus::Unavailable,
+            _ => LineageStatus::Unrecognized,
+        },
+        Some(Value::Number(n)) => match n.as_i64() {
+            Some(1) => LineageStatus::ParentRecorded,
+            Some(2) => LineageStatus::NoParentRecorded,
+            Some(3) => LineageStatus::Unavailable,
+            _ => LineageStatus::Unrecognized,
+        },
+        _ => LineageStatus::Unrecognized,
+    }
+}
+
+/// One record per requested ID, in request order; anything else is rejected
+/// rather than matched up by guesswork.
+pub(crate) fn parse_lineage_batch(
+    requested: &[String],
+    value: &Value,
+) -> Result<Vec<SessionLineageRecord>, String> {
+    let rows = value
+        .get("sessions")
+        .and_then(|v| v.as_array())
+        .ok_or("Lineage response has no sessions list.")?;
+    if rows.len() != requested.len() {
+        return Err(format!(
+            "Lineage response has {} records for {} requested sessions.",
+            rows.len(),
+            requested.len()
+        ));
+    }
+    let text = |row: &Value, a: &str, b: &str| {
+        row.get(a)
+            .or_else(|| row.get(b))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string()
+    };
+    requested
+        .iter()
+        .zip(rows)
+        .map(|(id, row)| {
+            if text(row, "sessionId", "session_id") != *id {
+                return Err(format!("Lineage response is out of request order at {id}."));
+            }
+            let parent = text(row, "parentSessionId", "parent_session_id");
+            let status = parse_lineage_status(row.get("status"));
+            Ok(match status {
+                LineageStatus::ParentRecorded if !parent.is_empty() => SessionLineageRecord {
+                    session_id: id.clone(),
+                    status,
+                    parent_session_id: Some(parent),
+                },
+                LineageStatus::ParentRecorded => SessionLineageRecord {
+                    session_id: id.clone(),
+                    status: LineageStatus::Unrecognized,
+                    parent_session_id: None,
+                },
+                status => SessionLineageRecord {
+                    session_id: id.clone(),
+                    status,
+                    parent_session_id: None,
+                },
+            })
+        })
+        .collect()
+}
+
+/// A Loom built before the lineage endpoint answers with no route.
+pub(crate) fn lineage_unsupported(err: &str) -> bool {
+    ["404", "405", "501"]
+        .iter()
+        .any(|code| err.starts_with(&format!("Loom returned HTTP {code}")))
+}
+
+/// The lineage request body. The gateway decodes with protojson, so the
+/// proto field `session_ids` (LookupSessionLineageRequest, loom.proto)
+/// travels as camelCase `sessionIds` — snake_case here would be silently
+/// dropped and the server would reject the empty request. The SSE
+/// handler's encoding/json decoder is the only snake_case surface; the
+/// gateway is not one (QC-03's lesson applied here).
+pub(crate) fn lineage_request_body(batch: &[String]) -> Value {
+    serde_json::json!({ "sessionIds": batch })
+}
+
+#[tauri::command]
+pub async fn session_lineage_lookup(
+    session_ids: Vec<String>,
+) -> Result<SessionLineageLookup, String> {
+    let (batches, rejected) = lineage_batches(&session_ids);
+    let mut out = SessionLineageLookup {
+        supported: true,
+        records: Vec::new(),
+        rejected,
+        failed: Vec::new(),
+        error: None,
+    };
+    for (i, batch) in batches.iter().enumerate() {
+        let result = loom_send(
+            "POST",
+            "/v1/sessions:lookupLineage".into(),
+            Some(lineage_request_body(batch)),
+        )
+        .await
+        .and_then(|value| parse_lineage_batch(batch, &value));
+        match result {
+            Ok(records) => out.records.extend(records),
+            Err(e) => {
+                out.supported = !lineage_unsupported(&e);
+                out.error = Some(e);
+                out.failed = batches[i..].concat();
+                break;
+            }
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn ids(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn lineage_batches_dedupe_reject_and_bound() {
+        let mut list: Vec<String> = (0..450).map(|i| format!("s{i}")).collect();
+        list.push("s3".into());
+        list.push(" ".into());
+        list.push("x".repeat(LINEAGE_ID_MAX + 1));
+        let (batches, rejected) = lineage_batches(&list);
+        assert_eq!(
+            batches.iter().map(Vec::len).collect::<Vec<_>>(),
+            vec![200, 200, 50]
+        );
+        assert_eq!(batches[0][0], "s0");
+        assert_eq!(batches[2][49], "s449");
+        assert_eq!(rejected.len(), 2);
+    }
+
+    #[test]
+    fn parse_lineage_keeps_the_three_states_distinct() {
+        let req = ids(&["a", "b", "c", "d"]);
+        let body = json!({ "sessions": [
+            { "sessionId": "a", "status": "STATUS_PARENT_RECORDED", "parentSessionId": "p" },
+            { "sessionId": "b", "status": "STATUS_NO_PARENT_RECORDED" },
+            { "sessionId": "c", "status": 3 },
+            { "sessionId": "d", "status": "STATUS_PARENT_RECORDED" },
+        ]});
+        let rows = parse_lineage_batch(&req, &body).unwrap();
+        assert_eq!(rows[0].status, LineageStatus::ParentRecorded);
+        assert_eq!(rows[0].parent_session_id.as_deref(), Some("p"));
+        assert_eq!(rows[1].status, LineageStatus::NoParentRecorded);
+        assert_eq!(rows[1].parent_session_id, None);
+        assert_eq!(rows[2].status, LineageStatus::Unavailable);
+        // A parent status without a parent ID is not an edge.
+        assert_eq!(rows[3].status, LineageStatus::Unrecognized);
+        assert_eq!(rows[3].parent_session_id, None);
+    }
+
+    #[test]
+    fn parse_lineage_rejects_misaligned_responses() {
+        let req = ids(&["a", "b"]);
+        let swapped = json!({ "sessions": [
+            { "sessionId": "b", "status": "STATUS_NO_PARENT_RECORDED" },
+            { "sessionId": "a", "status": "STATUS_NO_PARENT_RECORDED" },
+        ]});
+        assert!(parse_lineage_batch(&req, &swapped).is_err());
+        assert!(parse_lineage_batch(&req, &json!({ "sessions": [] })).is_err());
+        assert!(parse_lineage_batch(&req, &json!({})).is_err());
+    }
+
+    #[test]
+    fn lineage_request_body_uses_gateway_protojson_names() {
+        // The gateway decodes with protojson: `sessionIds`, never the
+        // proto field's snake_case spelling (which the gateway would
+        // silently drop, leaving an empty request). The loopback-stub
+        // test below pins the same shape on the wire.
+        let body = lineage_request_body(&ids(&["s1", "s2"]));
+        assert_eq!(body["sessionIds"], json!(["s1", "s2"]));
+        assert!(body.get("session_ids").is_none());
+        assert!(body.get("sessionIds").is_some());
+    }
+
+    #[test]
+    fn hitl_response_rejects_bodies_the_server_cannot_accept() {
+        assert!(hitl_response_valid("").is_ok());
+        assert!(hitl_response_valid("approved, thanks").is_ok());
+        assert!(hitl_response_valid(&"x".repeat(16 * 1024)).is_ok());
+        let err = hitl_response_valid(&"x".repeat(16 * 1024 + 1)).unwrap_err();
+        assert!(err.contains("16 KiB"), "{err}");
+    }
+
+    #[test]
+    fn older_loom_without_the_route_is_unsupported_not_an_error_state() {
+        assert!(lineage_unsupported("Loom returned HTTP 404: Not Found"));
+        assert!(lineage_unsupported(
+            "Loom returned HTTP 501: Not Implemented"
+        ));
+        assert!(!lineage_unsupported("Loom returned HTTP 500: boom"));
+        assert!(!lineage_unsupported("Connection refused"));
+    }
+
+    // --- Agent-create + session wire contract (loopback stub) ---
+    //
+    // These commands resolve LOOM_ADDR at call time, so the only safe seam
+    // in a multithreaded test process is a child process with its own
+    // environment (same pattern as execution_admission_tests.rs). The parent
+    // serves a disposable loopback peer and asserts the exact method, path,
+    // and body each command sends; the child drives the commands. The
+    // assertions pin method/path/body only — no Authorization header is
+    // asserted here (bearer injection is separate pending work).
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    use std::time::Duration;
+
+    #[test]
+    fn agent_and_session_commands_reject_blank_inputs() {
+        tauri::async_runtime::block_on(async {
+            assert!(agent_create(json!("not-an-object")).await.is_err());
+            assert!(agent_create(json!({})).await.is_err());
+            assert!(agent_start("  ".into()).await.is_err());
+            assert!(agent_delete("".into()).await.is_err());
+            assert!(session_delete("".into()).await.is_err());
+            let empty = session_lineage_lookup(vec![]).await.unwrap();
+            assert!(empty.supported && empty.records.is_empty());
+        });
+    }
+
+    #[test]
+    fn agent_create_and_session_commands_hit_the_stub() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = stop.clone();
+        let peer = std::thread::spawn(move || {
+            let mut requests: Vec<(String, String)> = Vec::new();
+            while !stopped.load(Ordering::SeqCst) {
+                let (mut stream, _) = match listener.accept() {
+                    Ok(s) => s,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                        continue;
+                    }
+                    Err(_) => continue,
+                };
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut first = String::new();
+                if reader.read_line(&mut first).is_err() {
+                    continue;
+                }
+                let mut length = 0usize;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).is_err() {
+                        break;
+                    }
+                    if line.trim().is_empty() {
+                        break;
+                    }
+                    if let Some((key, value)) = line.split_once(':') {
+                        if key.eq_ignore_ascii_case("content-length") {
+                            length = value.trim().parse().unwrap_or(0);
+                        }
+                    }
+                }
+                let mut body = vec![0; length];
+                if length > 0 && reader.read_exact(&mut body).is_err() {
+                    continue;
+                }
+                let mut parts = first.split_whitespace();
+                let method = parts.next().unwrap_or("").to_string();
+                let path = parts.next().unwrap_or("").to_string();
+                let (status, payload) = match (method.as_str(), path.as_str()) {
+                    ("POST", "/v1/agents") => ("200 OK", r#"{"agentId":"ag-1"}"#),
+                    ("POST", "/v1/agents/ag-1:start") => ("200 OK", r#"{"agentId":"ag-1"}"#),
+                    ("DELETE", "/v1/agents/a%20b") => ("200 OK", r#"{"message":"Deleted."}"#),
+                    ("DELETE", "/v1/sessions/sess-1") => {
+                        ("200 OK", r#"{"message":"Session deleted."}"#)
+                    }
+                    ("POST", "/v1/sessions:lookupLineage") => (
+                        "200 OK",
+                        r#"{"sessions":[{"sessionId":"s1","status":"STATUS_PARENT_RECORDED","parentSessionId":"p1"}]}"#,
+                    ),
+                    _ => ("404 Not Found", r#"{"message":"Not Found"}"#),
+                };
+                requests.push((
+                    first.trim().to_string(),
+                    String::from_utf8_lossy(&body).into_owned(),
+                ));
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                    payload.len()
+                );
+            }
+            requests
+        });
+        // A child process scopes LOOM_ADDR without mutating a multithreaded test process's environment.
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "loom_http::tests::agent_create_and_session_child",
+                "--nocapture",
+            ])
+            .env("LOOM_HTTP_STUB_CHILD", "1")
+            .env("LOOM_ADDR", addr.to_string())
+            .output()
+            .unwrap();
+        stop.store(true, Ordering::SeqCst);
+        let requests = peer.join().unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let lines: Vec<&str> = requests.iter().map(|(l, _)| l.as_str()).collect();
+        assert_eq!(
+            lines,
+            [
+                "POST /v1/agents HTTP/1.1",
+                "POST /v1/agents/ag-1:start HTTP/1.1",
+                "DELETE /v1/agents/a%20b HTTP/1.1",
+                "DELETE /v1/sessions/sess-1 HTTP/1.1",
+                "POST /v1/sessions:lookupLineage HTTP/1.1",
+            ],
+            "unexpected requests: {requests:?}"
+        );
+        // agent_create posts the nested CreateAgentRequest wrapper, never a bare config.
+        let created: Value = serde_json::from_str(&requests[0].1).unwrap();
+        assert_eq!(created["config"]["name"], "fixture-agent");
+        assert!(
+            created.get("name").is_none(),
+            "bare config must not be posted: {created}"
+        );
+        assert_eq!(requests[1].1, "{}");
+        assert_eq!(requests[2].1, "");
+        assert_eq!(requests[3].1, "");
+        let lineage: Value = serde_json::from_str(&requests[4].1).unwrap();
+        assert_eq!(lineage["sessionIds"], json!(["s1"]));
+    }
+
+    #[test]
+    fn agent_create_and_session_child() {
+        if std::env::var("LOOM_HTTP_STUB_CHILD").as_deref() != Ok("1") {
+            return;
+        }
+        tauri::async_runtime::block_on(async {
+            let created = agent_create(json!({"name": "fixture-agent", "model": "test"}))
+                .await
+                .unwrap();
+            assert_eq!(created["agentId"], "ag-1");
+            agent_start("ag-1".into()).await.unwrap();
+            assert_eq!(
+                agent_delete("a b".into()).await.unwrap()["message"],
+                json!("Deleted.")
+            );
+            assert_eq!(
+                session_delete("sess-1".into()).await.unwrap(),
+                "Session deleted."
+            );
+            let lookup = session_lineage_lookup(vec!["s1".to_string()])
+                .await
+                .unwrap();
+            assert!(lookup.supported);
+            assert_eq!(lookup.records.len(), 1);
+            assert_eq!(lookup.records[0].status, LineageStatus::ParentRecorded);
+            assert_eq!(lookup.records[0].parent_session_id.as_deref(), Some("p1"));
+        });
+    }
 }

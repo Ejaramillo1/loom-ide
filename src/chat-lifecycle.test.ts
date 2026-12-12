@@ -83,6 +83,7 @@ type ChatStubs = {
   askLoom: ReturnType<typeof vi.fn>;
   recordRunStart: ReturnType<typeof vi.fn>;
   recordRunSettle: ReturnType<typeof vi.fn>;
+  captureLiveTrace: ReturnType<typeof vi.fn>;
   trackPendingHit: ReturnType<typeof vi.fn>;
   resolvePendingHit: ReturnType<typeof vi.fn>;
 };
@@ -112,6 +113,7 @@ function defaultStubs(): ChatStubs {
     askLoom: vi.fn(async () => ({ text: "unary reply" })),
     recordRunStart: vi.fn(() => "run-1"),
     recordRunSettle: vi.fn(),
+    captureLiveTrace: vi.fn(async () => {}),
     trackPendingHit: vi.fn(),
     resolvePendingHit: vi.fn(),
   };
@@ -184,24 +186,24 @@ async function shell(stubs: ChatStubs = defaultStubs()) {
     "sessions", "workItems", "selectedWorkId", "selectedSessionId", "selectedAgentId", "activeIntentId",
     "UNASSIGNED_KEY", "CHAT_DRAFT_KEY",
     "setLoomReachable", "setSphereState", "renderStatusPill", "isLoomConnectionError",
-    "addChatError", "addChatMessage", "cacheChatMessage",
+    "addChatError", "addChatMessage", "cacheChatMessage", "setReplyText",
     "refreshSessions", "refreshAgents", "setWorkSession",
     "renderWorkList", "renderSessionBar", "loadWorkArtifacts",
     "getLoomStatus", "answerClarification", "buildChatContext", "expandChatOnReply", "cancelLoomStream",
-    "askLoomStream", "askLoom", "recordRunStart", "recordRunSettle", "trackPendingHit", "resolvePendingHit",
+    "askLoomStream", "askLoom", "recordRunStart", "recordRunSettle", "captureLiveTrace", "trackPendingHit", "resolvePendingHit",
     code + "\nreturn install();",
   )(
     document, window, (sel: string) => node(sel.slice(1)), localStorage,
     false, false, "idle",
     0, null, null,
-    [], [], null, null, null, null,
+    [], [], null, "sess-1", null, null,
     "__unassigned", "draft-key",
     stubs.setLoomReachable, stubs.setSphereState, stubs.renderStatusPill, stubs.isLoomConnectionError,
-    stubs.addChatError, stubs.addChatMessage, stubs.cacheChatMessage,
+    stubs.addChatError, stubs.addChatMessage, stubs.cacheChatMessage, (bubble: any, text: string) => { bubble.textContent = text; },
     stubs.refreshSessions, stubs.refreshAgents, stubs.setWorkSession,
     stubs.renderWorkList, stubs.renderSessionBar, stubs.loadWorkArtifacts,
     stubs.getLoomStatus, stubs.answerClarification, stubs.buildChatContext, stubs.expandChatOnReply, cancelLoomStream,
-    stubs.askLoomStream, stubs.askLoom, stubs.recordRunStart, stubs.recordRunSettle, stubs.trackPendingHit, stubs.resolvePendingHit,
+    stubs.askLoomStream, stubs.askLoom, stubs.recordRunStart, stubs.recordRunSettle, stubs.captureLiveTrace, stubs.trackPendingHit, stubs.resolvePendingHit,
   );
   return { api, stubs, node, window, localStorage, cancelLoomStream };
 }
@@ -375,7 +377,7 @@ it("without a captured session, completion reports the missing identity instead 
     return new Promise<void>(() => {});
   });
   const { api } = await shell(stubs);
-
+  api.setSelectedSessionId(null);
   void api.sendChat("hello");
   api.handleStreamEvent({ requestId: sends[0], kind: "done" });
   await tick();
@@ -542,6 +544,80 @@ it("records cancelled and failed outcomes with partial flags", async () => {
   );
 });
 
+it("captures the SSE completion event's trace_id into the run record and offers a trace button", async () => {
+  const stubs = defaultStubs();
+  const sends: string[] = [];
+  stubs.askLoomStream = vi.fn((requestId: string) => {
+    sends.push(requestId);
+    return new Promise<void>(() => {});
+  });
+  const { api } = await shell(stubs);
+
+  void api.sendChat("hello");
+  const state = [...api.getActiveStreams().values()][0] as any;
+  // Intermediate events carry an empty trace_id: not a trace.
+  api.handleStreamEvent({ requestId: sends[0], kind: "progress", event: { partial_content: "par", trace_id: "" } });
+  expect(state.traceId).toBeNull();
+  // The terminal COMPLETED event sets it (loom.proto WeaveProgress.trace_id, field 25);
+  // a later event must not overwrite the first observation.
+  api.handleStreamEvent({ requestId: sends[0], kind: "progress", event: { partial_content: "partwo", trace_id: "tr-first" } });
+  api.handleStreamEvent({ requestId: sends[0], kind: "progress", event: { trace_id: "tr-second" } });
+  expect(state.traceId).toBe("tr-first");
+  api.handleStreamEvent({ requestId: sends[0], kind: "done" });
+  await tick();
+  expect(stubs.recordRunSettle).toHaveBeenCalledWith(
+    "run-1",
+    expect.objectContaining({ status: "succeeded", traceId: "tr-first", sessionId: "sess-1" }),
+  );
+  const traceBtn = state.msg.children.find((c: any) => c.className === "chat-trace");
+  expect(traceBtn?.textContent).toBe("View trace ›");
+  // The completed streamed turn is kept beyond Loom's in-memory store.
+  expect(stubs.captureLiveTrace).toHaveBeenCalledWith("tr-first");
+});
+
+it("keeps the completion event's trace_id on a failed streamed turn", async () => {
+  const stubs = defaultStubs();
+  const sends: string[] = [];
+  stubs.askLoomStream = vi.fn((requestId: string) => {
+    sends.push(requestId);
+    return new Promise<void>(() => {});
+  });
+  const { api } = await shell(stubs);
+
+  void api.sendChat("hello");
+  api.handleStreamEvent({ requestId: sends[0], kind: "progress", event: { partial_content: "par", trace_id: "tr-fail" } });
+  api.handleStreamEvent({ requestId: sends[0], kind: "error", error: "boom" });
+  expect(stubs.recordRunSettle).toHaveBeenCalledWith(
+    "run-1",
+    expect.objectContaining({ status: "failed", partial: true, traceId: "tr-fail" }),
+  );
+  // A failed turn's trace is still a real recorded execution: keep it too.
+  expect(stubs.captureLiveTrace).toHaveBeenCalledWith("tr-fail");
+});
+
+it("leaves the run record's trace id null when the server records no trace", async () => {
+  const stubs = defaultStubs();
+  const sends: string[] = [];
+  stubs.askLoomStream = vi.fn((requestId: string) => {
+    sends.push(requestId);
+    return new Promise<void>(() => {});
+  });
+  const { api } = await shell(stubs);
+
+  void api.sendChat("hello");
+  const state = [...api.getActiveStreams().values()][0] as any;
+  api.handleStreamEvent({ requestId: sends[0], kind: "progress", event: { partial_content: "done text" } });
+  api.handleStreamEvent({ requestId: sends[0], kind: "done" });
+  await tick();
+  expect(stubs.recordRunSettle).toHaveBeenCalledWith(
+    "run-1",
+    expect.objectContaining({ status: "succeeded", traceId: null }),
+  );
+  expect(state.msg.children.some((c: any) => c.className === "chat-trace")).toBe(false);
+  // No trace ID means the server recorded none: nothing is captured.
+  expect(stubs.captureLiveTrace).not.toHaveBeenCalled();
+});
+
 
 it("keeps the Stop control when the finished request was not the only stream (review #11)", async () => {
   const stubs = defaultStubs();
@@ -589,7 +665,7 @@ it("passes the active intent's budget to the unary fallback path (W-1)", async (
   void api.sendChat("hello");
   await tick();
   expect(stubs.askLoom).toHaveBeenCalledWith(
-    "hello", undefined, undefined, expect.anything(), 3, 90, "w1", "i1",
+    "hello", "sess-1", undefined, expect.anything(), 3, 90, "w1", "i1",
   );
 });
 

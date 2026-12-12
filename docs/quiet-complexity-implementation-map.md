@@ -191,12 +191,13 @@ Files/regions:
   `installRightResize()` (drag/keyboard resize).
 - Agent/session status panels: `index.html:233-283` `#inspector-context`
   sections (`attention-list`, `inspector-session-detail`,
-  `inspector-agent-detail`, `inspector-tools`, `inspector-models`,
+  `inspector-agent-detail`, `inspector-models`,
   `inspector-providers`, `inspector-artifact-stats`, `inspector-server-config`,
-  `inspector-storage-status`).
+  `inspector-storage-status`). The registered-tools catalog lives in Agents →
+  Create agent → Tools; the session-scoped "Request tool permission…" action
+  sits in the Session detail section.
 - Renderers: `src/main.ts:3187` `renderInspectorContext()`, `3199`
-  `renderInspectorSessionDetail()`, `3215` `renderInspectorAgentDetail()`,
-  `3231` `renderInspectorTools()`.
+  `renderInspectorSessionDetail()`, `3215` `renderInspectorAgentDetail()`.
 - Layout: `src/style.css:1615-1628` `.right-col`, `3902-3915` Spatial chat
   column (`--spatial-chat-w`; `order:-1` puts conversation on the **left** in
   Spatial).

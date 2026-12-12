@@ -24,13 +24,18 @@ use tauri::{AppHandle, Manager, State};
 
 mod experiment;
 mod feed_reader;
+mod hawk;
 mod knowledge;
 #[path = "../../shared/navigation.rs"]
 mod navigation;
+mod trace_db;
+mod trace_index;
+mod trajectory_reader;
 use experiment::{Experiment, ExperimentStore};
 mod loom_http;
 mod loom_stream;
 mod loom_tasks;
+mod project;
 mod spatial;
 mod store;
 mod workspace;
@@ -76,9 +81,31 @@ where
     d.deserialize_any(I64Visitor)
 }
 
+/// Like `de_i64`, but an absent or null value stays `None` instead of 0:
+/// for telemetry, "not recorded" and "recorded as 0" must remain distinct.
+/// Malformed values are still errors, never a silent default.
+fn de_opt_i64<'de, D>(d: D) -> Result<Option<i64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    struct Wrap(#[serde(deserialize_with = "de_i64")] i64);
+    Ok(Option::<Wrap>::deserialize(d)?.map(|w| w.0))
+}
+
+/// `#[serde(default)]` only covers a missing key; this also maps an explicit
+/// JSON null to the type's empty value (e.g. `"events": null`).
+fn de_null_default<'de, D, T>(d: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Ok(Option::<T>::deserialize(d)?.unwrap_or_default())
+}
+
 /// Percent-encode one URL path/query segment (RFC 3986 unreserved set kept
 /// as-is). Used for ids interpolated into request paths.
-fn percent_encode(s: &str) -> String {
+pub(crate) fn percent_encode(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for b in s.bytes() {
         match b {
@@ -135,6 +162,52 @@ pub struct AppState {
     experiments: Mutex<ExperimentStore>,
     intents: Mutex<IntentStore>,
     workspace: Mutex<WorkspaceStore>,
+    projects: Mutex<project::ProjectStore>,
+}
+
+#[tauri::command]
+fn list_local_projects(state: State<AppState>) -> Result<project::Projects, String> {
+    state
+        .projects
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .reload()
+}
+
+#[tauri::command]
+fn create_local_project(
+    name: String,
+    description: String,
+    state: State<AppState>,
+) -> Result<project::Projects, String> {
+    state
+        .projects
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .create(name, description)
+}
+
+#[tauri::command]
+fn select_local_project(id: String, state: State<AppState>) -> Result<project::Projects, String> {
+    state
+        .projects
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .select(&id)
+}
+
+#[tauri::command]
+fn link_trace_project(
+    id: String,
+    source: String,
+    project: String,
+    state: State<AppState>,
+) -> Result<project::Projects, String> {
+    state
+        .projects
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .add_trace_project(&id, source, project)
 }
 
 // ---------------------------------------------------------------------------
@@ -879,6 +952,24 @@ pub struct Session {
     pub updated_at: i64,
     #[serde(default, alias = "conversationCount")]
     pub conversation_count: i32,
+    #[serde(
+        default,
+        rename(deserialize = "metadata", serialize = "project_id"),
+        deserialize_with = "session_project_id"
+    )]
+    pub project_id: Option<String>,
+}
+
+fn session_project_id<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let metadata = Option::<HashMap<String, String>>::deserialize(deserializer)?;
+    Ok(metadata.and_then(|m| {
+        m.get("project_id")
+            .filter(|id| !id.trim().is_empty())
+            .cloned()
+    }))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -915,8 +1006,53 @@ struct AgentsResponse {
 pub struct HistoryMessage {
     #[serde(default)]
     pub role: String,
+    /// None when the JSON had no content (absent or null); Some("") is a recorded empty value.
+    /// `decode_loom_history` applies Loom's proto3 rule first: an omitted key there is Some("").
     #[serde(default)]
-    pub content: String,
+    pub content: Option<String>,
+    /// Unix seconds; 0 when Loom did not send one.
+    #[serde(default, deserialize_with = "de_i64")]
+    pub timestamp: i64,
+    /// Declared by loom.proto but not filled in by Loom's history today.
+    #[serde(default, alias = "toolCalls")]
+    pub tool_calls: Vec<HistoryToolCall>,
+    #[serde(default)]
+    pub cost: Option<HistoryCost>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HistoryToolCall {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default, alias = "argsJson")]
+    pub args_json: String,
+    #[serde(default, alias = "resultJson")]
+    pub result_json: Option<String>,
+    #[serde(default, alias = "durationMs", deserialize_with = "de_opt_i64")]
+    pub duration_ms: Option<i64>,
+    #[serde(default)]
+    pub success: bool,
+    #[serde(default)]
+    pub error: String,
+}
+
+/// CostInfo. A missing total stays None (unknown), never 0.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HistoryCost {
+    #[serde(default, alias = "totalCostUsd")]
+    pub total_cost_usd: Option<f64>,
+    #[serde(default, alias = "llmCost")]
+    pub llm_cost: Option<HistoryLlmCost>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HistoryLlmCost {
+    #[serde(default, alias = "totalTokens", deserialize_with = "de_opt_i64")]
+    pub total_tokens: Option<i64>,
+    #[serde(default, alias = "inputTokens", deserialize_with = "de_opt_i64")]
+    pub input_tokens: Option<i64>,
+    #[serde(default, alias = "outputTokens", deserialize_with = "de_opt_i64")]
+    pub output_tokens: Option<i64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1151,7 +1287,7 @@ pub struct SessionDetail {
     #[serde(default)]
     pub state: String,
     #[serde(default, alias = "totalCostUsd")]
-    pub total_cost_usd: f64,
+    pub total_cost_usd: Option<f64>,
     #[serde(default, alias = "conversationCount")]
     pub conversation_count: i32,
     #[serde(default)]
@@ -1204,11 +1340,20 @@ pub struct Trace {
     pub root_span: Option<TraceSpan>,
     #[serde(default)]
     pub spans: Vec<TraceSpan>,
-    #[serde(default, alias = "totalDurationMs", deserialize_with = "de_i64")]
-    pub total_duration_ms: i64,
+    #[serde(default, alias = "totalDurationMs", deserialize_with = "de_opt_i64")]
+    pub total_duration_ms: Option<i64>,
+    /// Trace.total_cost (CostInfo); None when Loom sent none.
+    #[serde(default, alias = "totalCost")]
+    pub total_cost: Option<HistoryCost>,
+    /// Where this copy was read from, for the inspector: the connected Loom,
+    /// the trace database (and which source in it), or the JSONL archive.
+    /// Set by the Desktop, never by Loom.
+    #[serde(default, skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub read_from: Option<String>,
 }
 
-/// A trace span.
+/// A trace span. End time and duration are None when not recorded (an
+/// open span), distinct from an explicit 0.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TraceSpan {
     #[serde(default)]
@@ -1219,14 +1364,28 @@ pub struct TraceSpan {
     pub name: String,
     #[serde(default, alias = "startTimeUs", deserialize_with = "de_i64")]
     pub start_time_us: i64,
-    #[serde(default, alias = "endTimeUs", deserialize_with = "de_i64")]
-    pub end_time_us: i64,
-    #[serde(default, alias = "durationUs", deserialize_with = "de_i64")]
-    pub duration_us: i64,
+    #[serde(default, alias = "endTimeUs", deserialize_with = "de_opt_i64")]
+    pub end_time_us: Option<i64>,
+    #[serde(default, alias = "durationUs", deserialize_with = "de_opt_i64")]
+    pub duration_us: Option<i64>,
     #[serde(default)]
     pub status: String,
     #[serde(default)]
     pub attributes: HashMap<String, String>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub events: Vec<SpanEvent>,
+}
+
+/// A span event (loom.proto SpanEvent). Any event name is kept, known or
+/// not; attribute values are kept as sent, including nested JSON.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SpanEvent {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub name: String,
+    #[serde(default, alias = "timestampUs", deserialize_with = "de_opt_i64")]
+    pub timestamp_us: Option<i64>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub attributes: serde_json::Map<String, serde_json::Value>,
 }
 
 /// An LLM model (GET /v1/models).
@@ -1467,6 +1626,16 @@ async fn get_loom_status() -> LoomStatus {
                 ),
             }
         }
+        // A 401 is not "unavailable": the server is up but refused the
+        // request, so the sphere must say auth, not "start the server".
+        Ok(Ok((401, _))) => (
+            false,
+            "Loom refused the connection (HTTP 401). The server requires auth: set LOOM_SERVER_TOKEN and restart the IDE.".to_string(),
+        ),
+        // A set-but-invalid token is a configuration error, not downtime.
+        Ok(Err(e)) if e.contains("LOOM_SERVER_TOKEN") => {
+            (false, format!("Loom status check failed: {e}"))
+        }
         _ => (
             false,
             "Loom is unavailable. Start looms serve --http-port 5006.".to_string(),
@@ -1499,6 +1668,16 @@ fn parse_content_length(head: &str) -> Option<usize> {
 /// dribbles bytes cannot hold a worker forever and a runaway response
 /// cannot grow memory without bound. Timeouts surface as a plain
 /// "timed out" message instead of raw OS text.
+///
+/// Redirects are NEVER followed: this function issues exactly one request
+/// on one connection and returns whatever status the peer answered,
+/// including a 3xx, to the caller as-is — it never reads a `Location`
+/// header and never issues a second request. A bearer token therefore
+/// cannot leak to a redirect destination; see
+/// `gateway_tests::redirect_response_is_not_followed_and_token_never_leaves_origin`.
+/// The one retry in `loom_request_at` is not a redirect either: it re-issues
+/// the same GET to the same address, and only after a connection-level
+/// failure (refused/timed out) that produced no response at all.
 /// The Loom server address: `LOOM_ADDR` overrides the localhost default
 /// (§2.2.4 — configurable without recompiling).
 pub(crate) fn loom_addr() -> String {
@@ -1509,6 +1688,32 @@ pub(crate) fn loom_addr() -> String {
         .unwrap_or_else(|| "127.0.0.1:5006".to_string())
 }
 
+/// The bearer token sent on the main Loom connection when the server runs
+/// with required JWT auth. `LOOM_SERVER_TOKEN` is optional: when unset (or
+/// empty) the IDE sends no Authorization header, preserving the legacy
+/// auth-disabled / x-user-id behavior. A set-but-invalid token is a hard
+/// error so a silently skipped header can't masquerade as "auth not needed".
+/// Distinct from the feed credential (`LOOM_FEED_ACCESS_TOKEN`, feed_reader.rs)
+/// and the trajectory credential (`LOOM_TRAJECTORY_TOKEN`,
+/// trajectory_reader.rs): the three tokens are not unified.
+pub(crate) fn loom_server_token() -> Result<Option<String>, String> {
+    match std::env::var("LOOM_SERVER_TOKEN") {
+        Ok(v) => {
+            let token = v.trim().to_string();
+            if token.is_empty() {
+                return Ok(None);
+            }
+            // Printable ASCII only: a bearer token is a single opaque value and must
+            // not contain CR/LF (header injection) or non-ASCII bytes.
+            if !token.bytes().all(|b| b.is_ascii_graphic()) {
+                return Err("LOOM_SERVER_TOKEN must contain only printable ASCII".into());
+            }
+            Ok(Some(token))
+        }
+        Err(_) => Ok(None),
+    }
+}
+
 fn loom_http_raw(
     method: &str,
     path: &str,
@@ -1516,7 +1721,65 @@ fn loom_http_raw(
     read_timeout: Duration,
     extra_headers: &[(&str, &str)],
 ) -> Result<(u16, Vec<u8>), String> {
-    let addr = loom_addr();
+    loom_http_raw_at_authed(
+        &loom_addr(),
+        method,
+        path,
+        body,
+        read_timeout,
+        extra_headers,
+    )
+}
+
+/// `loom_http_raw` against an explicit `ip:port`, with NO Loom server
+/// token. Hawk (a different service on 127.0.0.1:8080) and the feed reader
+/// (which carries its own feed credential, or probes the public spec
+/// unauthenticated) use this directly: the Loom server token must never be
+/// sent to either of them.
+pub(crate) fn loom_http_raw_at(
+    addr: &str,
+    method: &str,
+    path: &str,
+    body: Option<String>,
+    read_timeout: Duration,
+    extra_headers: &[(&str, &str)],
+) -> Result<(u16, Vec<u8>), String> {
+    loom_http_raw_at_inner(addr, method, path, body, read_timeout, extra_headers, None)
+}
+
+/// `loom_http_raw_at` for the Loom server itself: sends
+/// `Authorization: Bearer <token>` from `loom_server_token()` when set.
+/// A set-but-invalid token is a hard error, never a silently omitted header.
+fn loom_http_raw_at_authed(
+    addr: &str,
+    method: &str,
+    path: &str,
+    body: Option<String>,
+    read_timeout: Duration,
+    extra_headers: &[(&str, &str)],
+) -> Result<(u16, Vec<u8>), String> {
+    let token = loom_server_token()?;
+    loom_http_raw_at_inner(
+        addr,
+        method,
+        path,
+        body,
+        read_timeout,
+        extra_headers,
+        token.as_deref(),
+    )
+}
+
+fn loom_http_raw_at_inner(
+    addr: &str,
+    method: &str,
+    path: &str,
+    body: Option<String>,
+    read_timeout: Duration,
+    extra_headers: &[(&str, &str)],
+    server_token: Option<&str>,
+) -> Result<(u16, Vec<u8>), String> {
+    let addr = addr.to_string();
     let mut stream = TcpStream::connect_timeout(&addr.parse().unwrap(), Duration::from_secs(2))
         .map_err(|e| {
             format!("Loom is unavailable at {addr}. Start looms serve --http-port 5006. {e}")
@@ -1529,6 +1792,9 @@ fn loom_http_raw(
         .map_err(|e| e.to_string())?;
     let body = body.unwrap_or_default();
     let mut headers = String::from("Content-Type: application/json\r\n");
+    if let Some(token) = server_token {
+        headers.push_str(&format!("Authorization: Bearer {token}\r\n"));
+    }
     for (name, value) in extra_headers {
         headers.push_str(name);
         headers.push_str(": ");
@@ -1651,16 +1917,37 @@ fn loom_request_with_headers(
     body: Option<String>,
     extra_headers: &[(&str, &str)],
 ) -> Result<serde_json::Value, String> {
+    loom_request_at(&loom_addr(), method, path, body, extra_headers)
+}
+
+/// `loom_request_with_headers` against an explicit `ip:port`. The trace
+/// source uses it with a loopback-checked address so traces can be read from
+/// a second local Loom while chat stays on `LOOM_ADDR`.
+fn loom_request_at(
+    addr: &str,
+    method: &str,
+    path: &str,
+    body: Option<String>,
+    extra_headers: &[(&str, &str)],
+) -> Result<serde_json::Value, String> {
     let read_timeout = Duration::from_secs(if body.is_some() { 180 } else { 4 });
     // One retry for transient connection failures on idempotent GETs only
     // (§2.2.5); a failed POST is never replayed — it may have executed.
-    let first = loom_http_raw(method, path, body.clone(), read_timeout, extra_headers);
+    let first = loom_http_raw_at_authed(
+        addr,
+        method,
+        path,
+        body.clone(),
+        read_timeout,
+        extra_headers,
+    );
     let (status, payload) = match first {
         Err(e)
             if method == "GET" && (e.contains("Connection refused") || e.contains("timed out")) =>
         {
             std::thread::sleep(Duration::from_millis(500));
-            loom_http_raw(method, path, body, read_timeout, extra_headers).map_err(|_| e)?
+            loom_http_raw_at_authed(addr, method, path, body, read_timeout, extra_headers)
+                .map_err(|_| e)?
         }
         other => other?,
     };
@@ -1742,6 +2029,22 @@ async fn get_session_history(session_id: String) -> Result<Vec<HistoryMessage>, 
     })
     .await
     .map_err(|e| e.to_string())??;
+    decode_loom_history(value)
+}
+
+/// Decodes a Loom `GetSessionHistory` HTTP response. `loom.v1.Message.content`
+/// is a proto3 `string` without presence and the gateway's protojson marshaler
+/// omits it when it is "", so on this wire an absent key is Loom's recorded
+/// empty string, not missing data. An explicit `null` (never emitted by Loom)
+/// stays None, i.e. "no result recorded".
+fn decode_loom_history(mut value: serde_json::Value) -> Result<Vec<HistoryMessage>, String> {
+    if let Some(messages) = value.get_mut("messages").and_then(|m| m.as_array_mut()) {
+        for message in messages.iter_mut().filter_map(|m| m.as_object_mut()) {
+            message
+                .entry("content")
+                .or_insert_with(|| serde_json::Value::String(String::new()));
+        }
+    }
     let resp: HistoryResponse =
         serde_json::from_value(value).map_err(|e| format!("Unexpected history response: {e}"))?;
     Ok(resp.messages)
@@ -1869,22 +2172,60 @@ async fn list_tools() -> Result<Vec<ToolDefinition>, String> {
     Ok(resp.tools)
 }
 
-/// Get an execution trace (GET /v1/traces/{trace_id}).
+/// Get an execution trace from Loom, a loopback source, or the selected archive.
 #[tauri::command]
-async fn get_trace(trace_id: String) -> Result<Trace, String> {
+async fn get_trace(
+    app: AppHandle,
+    trace_id: String,
+    source: Option<String>,
+) -> Result<Trace, String> {
     if trace_id.trim().is_empty() {
         return Err("No trace ID provided.".to_string());
     }
-    let value = tauri::async_runtime::spawn_blocking(move || {
-        loom_request(
+    if source.as_deref() == Some("archive") {
+        let data = app.path().app_data_dir().map_err(|e| e.to_string())?;
+        return tauri::async_runtime::spawn_blocking(move || {
+            trace_index::archived_trace(&data, &trace_id)
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+    }
+    let addr = match source.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => trace_index::trace_source_addr(raw)?,
+        None => loom_addr(),
+    };
+    let data = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    tauri::async_runtime::spawn_blocking(move || {
+        match loom_request_at(
+            &addr,
             "GET",
             &format!("/v1/traces/{}", percent_encode(&trace_id)),
             None,
-        )
+            &[],
+        ) {
+            Ok(value) => {
+                let mut trace: Trace = serde_json::from_value(value.clone())
+                    .map_err(|e| format!("Unexpected trace response: {e}"))?;
+                trace.read_from = Some(format!("connected Loom ({addr})"));
+                // Keep a copy that survives Loom restarts and its in-memory
+                // trace limit. Best-effort and off this request's path.
+                trace_db::capture_live_in_background(data, addr, value);
+                Ok(trace)
+            }
+            // Loom cannot serve it (offline, or no longer holds it): a copy
+            // this installation captured earlier answers instead. Refusals
+            // (401/403) are returned as they are.
+            Err(e) if trace_db::live_fallback_allowed(&e) => {
+                match trace_db::live_trace(&data, &addr, &trace_id) {
+                    Ok(Some(trace)) => Ok(trace),
+                    _ => Err(e),
+                }
+            }
+            Err(e) => Err(e),
+        }
     })
     .await
-    .map_err(|e| e.to_string())??;
-    serde_json::from_value(value).map_err(|e| format!("Unexpected trace response: {e}"))
+    .map_err(|e| e.to_string())?
 }
 
 /// Get details of a single agent (GET /v1/agents/{agent_id}).
@@ -2433,6 +2774,11 @@ pub fn run() {
             let exp_store = ExperimentStore::load(exp_path)?;
             let int_path = intents_file_path(app.handle());
             let int_store = IntentStore::load(int_path)?;
+            // Start the trace database early; the first launch of a newly
+            // installed sidecar can be slow while Windows scans it.
+            trace_db::prewarm(app.handle().path().app_data_dir()?);
+            let project_path = app.handle().path().app_data_dir()?.join("loom-ide/projects.json");
+            let project_store = project::ProjectStore::load(project_path)?;
             let workspace_settings = workspace_settings_path(app.handle())?;
             let documents = app.handle().path().document_dir()
                 .map_err(|e| format!("Could not locate your Documents folder: {e}"))?;
@@ -2442,6 +2788,7 @@ pub fn run() {
                 experiments: Mutex::new(exp_store),
                 intents: Mutex::new(int_store),
                 workspace: Mutex::new(workspace_store),
+                projects: Mutex::new(project_store),
             });
             if cfg!(debug_assertions) {
                 app.handle().plugin(
@@ -2466,6 +2813,10 @@ pub fn run() {
             knowledge::knowledge_signature,
             knowledge::knowledge_canvas_layout_save,
             knowledge::knowledge_canvas_layout_load,
+            list_local_projects,
+            create_local_project,
+            select_local_project,
+            link_trace_project,
             get_work_items,
             add_work_item,
             set_work_status,
@@ -2482,6 +2833,8 @@ pub fn run() {
             delete_intent,
             get_attention,
             get_loom_status,
+            hawk::hawk_recorded_sessions,
+            hawk::hawk_recorded_session,
             ask_loom,
             loom_stream::ask_loom_stream,
             loom_stream::cancel_loom_stream,
@@ -2492,6 +2845,16 @@ pub fn run() {
             loom_stream::pattern_updates_stream,
             loom_stream::task_updates_stream,
             feed_reader::feed_read_page,
+            trajectory_reader::trajectory_read,
+            trace_index::list_imported_traces,
+            trace_index::persist_imported_trace_archive,
+            trace_db::trace_db_status,
+            trace_db::trace_db_import,
+            trace_db::trace_db_verify,
+            trace_db::trace_db_stats,
+            trace_db::capture_live_trace,
+            trace_index::imported_trace_overview,
+            trace_index::imported_trace_project,
             loom_http::mcp_servers_list,
             loom_http::mcp_server_get,
             loom_http::mcp_server_add,
@@ -2558,6 +2921,7 @@ pub fn run() {
             loom_http::session_delete,
             loom_http::session_resume,
             loom_http::session_resolve_gap,
+            loom_http::session_lineage_lookup,
             list_sessions,
             create_session,
             list_agents,
@@ -2911,6 +3275,40 @@ mod tests {
         assert_eq!(parse_i64(r#"{}"#).unwrap(), 0);
     }
 
+    #[test]
+    fn history_keeps_gateway_timestamp_and_optional_tool_calls_and_cost() {
+        // What the running Loom sends today: int64 timestamp as a string, nothing else.
+        let live: HistoryResponse = serde_json::from_str(
+            r#"{"sessionId":"s","messages":[{"id":"26","role":"user","content":"hi","timestamp":"1796881058"}]}"#,
+        )
+        .unwrap();
+        let m = &live.messages[0];
+        assert_eq!(m.timestamp, 1_796_881_058);
+        assert!(m.tool_calls.is_empty() && m.cost.is_none());
+        // The proto's optional fields pass through when a Loom fills them in.
+        let full: HistoryResponse = serde_json::from_str(
+            r#"{"messages":[{"role":"assistant","content":"ok","timestamp":7,
+              "toolCalls":[{"name":"search","argsJson":"{}","resultJson":"[]","durationMs":"12","success":true}],
+              "cost":{"totalCostUsd":0.25,"llmCost":{"totalTokens":30,"inputTokens":20,"outputTokens":10}}}]}"#,
+        )
+        .unwrap();
+        let m = &full.messages[0];
+        assert_eq!(m.tool_calls[0].duration_ms, Some(12));
+        assert_eq!(
+            m.cost
+                .as_ref()
+                .unwrap()
+                .llm_cost
+                .as_ref()
+                .unwrap()
+                .total_tokens,
+            Some(30)
+        );
+        let out = serde_json::to_value(m).unwrap();
+        assert_eq!(out["tool_calls"][0]["args_json"], "{}");
+        assert_eq!(out["cost"]["total_cost_usd"], 0.25);
+    }
+
     // ------------------------------------------------------------------
     // parse_content_length (loom_http_raw stops reading once the body
     // is complete instead of waiting for EOF)
@@ -2949,19 +3347,26 @@ mod tests {
 
     #[test]
     fn session_parses_gateway_json_camel_and_snake_case() {
-        let camel = r#"{"id":"s-1","name":"Main","state":"active","agentId":"a-1","agentName":"Weaver","updatedAt":"1720000000","conversationCount":3}"#;
+        let camel = r#"{"id":"s-1","name":"Main","state":"active","agentId":"a-1","agentName":"Weaver","updatedAt":"1720000000","conversationCount":3,"metadata":{"project_id":"p-1","other":"ignored"}}"#;
         let s: Session = serde_json::from_str(camel).unwrap();
         assert_eq!(s.id, "s-1");
         assert_eq!(s.agent_id, "a-1");
         assert_eq!(s.agent_name, "Weaver");
         assert_eq!(s.updated_at, 1_720_000_000);
         assert_eq!(s.conversation_count, 3);
+        assert_eq!(s.project_id.as_deref(), Some("p-1"));
+        let serialized = serde_json::to_value(&s).unwrap();
+        assert_eq!(serialized["project_id"], "p-1");
+        assert!(serialized.get("metadata").is_none());
         // protojson also accepts the proto field names; the aliases must
         // not break that.
         let snake = r#"{"id":"s-1","agent_id":"a-1","agent_name":"Weaver","updated_at":"1720000000","conversation_count":3}"#;
         let s2: Session = serde_json::from_str(snake).unwrap();
         assert_eq!(s2.agent_id, "a-1");
         assert_eq!(s2.updated_at, 1_720_000_000);
+        assert_eq!(s2.project_id, None);
+        let empty: Session = serde_json::from_str(r#"{"metadata":{"project_id":"  "}}"#).unwrap();
+        assert_eq!(empty.project_id, None);
     }
 
     #[test]

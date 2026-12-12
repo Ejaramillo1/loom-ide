@@ -1,9 +1,9 @@
 # Sombrero Galaxy — 18 November 2026
 
 The Sombrero photograph now appears automatically in Overview, including when
-Moss or another atmosphere was previously saved. **Menu → View → Background**
-changes the tint; Sombrero Galaxy is the untinted option and the default for
-fresh profiles. Other modes retain their reading backgrounds. The photograph
+Moss or another atmosphere was previously saved. **Menu → View → Overview
+background** changes the atmosphere; Sombrero Galaxy is the untinted option and
+the default for fresh profiles. Other modes retain their reading backgrounds. The photograph
 was already bundled but hidden behind the opaque scene; it now belongs to the
 visible host CSS background.
 
