@@ -6473,6 +6473,10 @@ interface StreamReplyState {
   runId: string;
   /** The turn's cost from the completion event (USD); null = unknown. */
   costUsd: number | null;
+  /** The turn's trace ID from the completion event (loom.proto
+      WeaveProgress.trace_id, field 25); null when the server recorded no
+      trace for the turn — the mirror of the unary path's reply.trace_id. */
+  traceId: string | null;
   finished: boolean;
   /** True once this stream has triggered the chat-panel expansion. */
   expanded: boolean;
@@ -6489,6 +6493,16 @@ function scrollChat() {
 function renderChatControls() {
   const stop = $("#chat-stop") as HTMLButtonElement | null;
   if (stop) stop.hidden = !(chatInFlight > 0 && activeStreamId !== null);
+}
+
+/** The trace ID carried by one WeaveProgress event, if any. The SSE wire
+    is snake_case (`trace_id`); a camelCase `traceId` is accepted only as
+    a defensive alias. Blank values are not a trace — the server sends an
+    empty trace_id on intermediate events. */
+function streamTraceId(e: LoomStreamEvent["event"] & object): string | null {
+  const raw = (e as { trace_id?: unknown; traceId?: unknown }).trace_id
+    ?? (e as { traceId?: unknown }).traceId;
+  return typeof raw === "string" && raw.trim() ? raw.trim() : null;
 }
 
 /** A streamed weave's progress: partial tokens, tool lifecycle, and
@@ -6520,6 +6534,15 @@ function handleStreamEvent(p: LoomStreamEvent) {
     const cost = (e as { cost?: { total_cost_usd?: number } }).cost?.total_cost_usd;
     if (typeof cost === "number" && st.costUsd === null) {
       st.costUsd = cost;
+    }
+    // The same completion event carries the turn's trace ID
+    // (WeaveProgress.trace_id, set on COMPLETED and FAILED, empty on
+    // intermediate events). First non-empty observation wins, mirroring
+    // the unary path's reply.trace_id; a turn with no tracer stays null
+    // instead of inventing an ID.
+    if (st.traceId === null) {
+      const traceId = streamTraceId(e);
+      if (traceId) st.traceId = traceId;
     }
     if (e.is_tool_started || e.is_tool_completed) {
       renderToolLine(st, e);
@@ -6816,6 +6839,7 @@ function finishStream(
       costUsd: st.costUsd,
       costSource: st.costUsd === null ? undefined : "weave completion event",
       sessionId: st.sessionId,
+      traceId: st.traceId,
     });
     setSphereState("idle");
     return;
@@ -6870,6 +6894,7 @@ function finishStream(
         costUsd: st.costUsd,
         costSource: st.costUsd === null ? undefined : "weave completion event",
         sessionId: st.sessionId,
+        traceId: st.traceId,
       });
       setSphereState("error");
       return;
@@ -6888,6 +6913,7 @@ function finishStream(
       costUsd: st.costUsd,
       costSource: st.costUsd === null ? undefined : "weave completion event",
       sessionId: st.sessionId,
+      traceId: st.traceId,
     });
     setSphereState("error");
     // Return the failed text to the composer so it survives a close —
@@ -6918,7 +6944,20 @@ function finishStream(
       costUsd: st.costUsd,
       costSource: st.costUsd === null ? undefined : "weave completion event",
       sessionId: st.sessionId,
+      traceId: st.traceId,
     });
+    // A streamed turn links to its live trace exactly like the unary
+    // path's "View trace ›" button (addChatMessage): the trace ID came
+    // from the completion event, so the button opens that turn's trace.
+    if (st.traceId) {
+      const traceBtn = document.createElement("button");
+      traceBtn.type = "button";
+      traceBtn.className = "chat-trace";
+      traceBtn.textContent = "View trace ›";
+      const traceId = st.traceId;
+      traceBtn.addEventListener("click", () => { void openTraceDialog(traceId); });
+      st.msg.append(traceBtn);
+    }
     if (st.sessionId && !sessions.some((s) => s.id === st.sessionId)) {
       await refreshSessions();
     }
@@ -7164,6 +7203,7 @@ async function sendChat(text: string) {
     startedAt,
     runId,
     costUsd: null,
+    traceId: null,
     finished: false,
     expanded: false,
   };

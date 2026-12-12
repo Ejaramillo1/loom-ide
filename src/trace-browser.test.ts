@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { ImportedTrace, ImportedTracePage, ImportedTraceQuery, Session, Trace, TraceSpan } from "./api";
-import { describeIndexError, exactIndexedTrace, experimentReference, formatIndexedTraceDuration, formatRecordedDuration, formatTraceDuration, formatTraceNodeDuration, formatTraceSumDuration, linkSessions, lookupIndexedTrace, normalizeTraceSource, recordedTraceDurationUs, recordedTraceScope } from "./trace-browser";
+import { describeIndexError, exactIndexedTrace, experimentReference, formatIndexedTraceDuration, formatRecordedDuration, formatTraceDuration, formatTraceNodeDuration, formatTraceSumDuration, linkSessions, liveTraceSessionId, lookupIndexedTrace, normalizeTraceSource, recordedTraceDurationUs, recordedTraceScope } from "./trace-browser";
 
 const indexed = (o: Partial<ImportedTrace>): ImportedTrace => ({ trace_id: "t", root_name: "", start_us: 0, duration_us: 0, span_count: 0, project: "", agent: "", session: "", has_error: false, referenced: false, ...o });
 
@@ -17,6 +17,17 @@ describe("opening an Executions trace on the graph", () => {
   it("leaves an unassociated or unindexed trace without any graph edge", () => {
     expect(recordedTraceScope(indexed({}))).toEqual({ levels: [], from: null });
     expect(recordedTraceScope(null)).toEqual({ levels: [], from: null });
+  });
+
+  it("resolves a live trace to exactly the session its own GetTrace record names", () => {
+    const live = (session_id: string): Trace => ({ id: "t", session_id, spans: [], total_duration_ms: null });
+    expect(liveTraceSessionId(live("sess-9"))).toBe("sess-9");
+    expect(liveTraceSessionId(live("  sess-9  "))).toBe("sess-9");
+    // Blank or absent: no session is recorded, and no other session is substituted.
+    expect(liveTraceSessionId(live(""))).toBeNull();
+    expect(liveTraceSessionId(live("   "))).toBeNull();
+    expect(liveTraceSessionId(null)).toBeNull();
+    expect(liveTraceSessionId(undefined)).toBeNull();
   });
 
   it("carries only the recorded experiment reference, and an unindexed trace's stays unknown", () => {

@@ -542,6 +542,74 @@ it("records cancelled and failed outcomes with partial flags", async () => {
   );
 });
 
+it("captures the SSE completion event's trace_id into the run record and offers a trace button", async () => {
+  const stubs = defaultStubs();
+  const sends: string[] = [];
+  stubs.askLoomStream = vi.fn((requestId: string) => {
+    sends.push(requestId);
+    return new Promise<void>(() => {});
+  });
+  const { api } = await shell(stubs);
+
+  void api.sendChat("hello");
+  const state = [...api.getActiveStreams().values()][0] as any;
+  // Intermediate events carry an empty trace_id: not a trace.
+  api.handleStreamEvent({ requestId: sends[0], kind: "progress", event: { partial_content: "par", trace_id: "" } });
+  expect(state.traceId).toBeNull();
+  // The terminal COMPLETED event sets it (loom.proto WeaveProgress.trace_id, field 25);
+  // a later event must not overwrite the first observation.
+  api.handleStreamEvent({ requestId: sends[0], kind: "progress", event: { partial_content: "partwo", trace_id: "tr-first" } });
+  api.handleStreamEvent({ requestId: sends[0], kind: "progress", event: { trace_id: "tr-second" } });
+  expect(state.traceId).toBe("tr-first");
+  api.handleStreamEvent({ requestId: sends[0], kind: "done" });
+  await tick();
+  expect(stubs.recordRunSettle).toHaveBeenCalledWith(
+    "run-1",
+    expect.objectContaining({ status: "succeeded", traceId: "tr-first", sessionId: "sess-1" }),
+  );
+  const traceBtn = state.msg.children.find((c: any) => c.className === "chat-trace");
+  expect(traceBtn?.textContent).toBe("View trace ›");
+});
+
+it("keeps the completion event's trace_id on a failed streamed turn", async () => {
+  const stubs = defaultStubs();
+  const sends: string[] = [];
+  stubs.askLoomStream = vi.fn((requestId: string) => {
+    sends.push(requestId);
+    return new Promise<void>(() => {});
+  });
+  const { api } = await shell(stubs);
+
+  void api.sendChat("hello");
+  api.handleStreamEvent({ requestId: sends[0], kind: "progress", event: { partial_content: "par", trace_id: "tr-fail" } });
+  api.handleStreamEvent({ requestId: sends[0], kind: "error", error: "boom" });
+  expect(stubs.recordRunSettle).toHaveBeenCalledWith(
+    "run-1",
+    expect.objectContaining({ status: "failed", partial: true, traceId: "tr-fail" }),
+  );
+});
+
+it("leaves the run record's trace id null when the server records no trace", async () => {
+  const stubs = defaultStubs();
+  const sends: string[] = [];
+  stubs.askLoomStream = vi.fn((requestId: string) => {
+    sends.push(requestId);
+    return new Promise<void>(() => {});
+  });
+  const { api } = await shell(stubs);
+
+  void api.sendChat("hello");
+  const state = [...api.getActiveStreams().values()][0] as any;
+  api.handleStreamEvent({ requestId: sends[0], kind: "progress", event: { partial_content: "done text" } });
+  api.handleStreamEvent({ requestId: sends[0], kind: "done" });
+  await tick();
+  expect(stubs.recordRunSettle).toHaveBeenCalledWith(
+    "run-1",
+    expect.objectContaining({ status: "succeeded", traceId: null }),
+  );
+  expect(state.msg.children.some((c: any) => c.className === "chat-trace")).toBe(false);
+});
+
 
 it("keeps the Stop control when the finished request was not the only stream (review #11)", async () => {
   const stubs = defaultStubs();

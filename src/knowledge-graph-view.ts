@@ -8,7 +8,7 @@ import { classifySpanError, inspectSpan, type SpanTab } from "./execution-graph"
 import { renderInspectorTabs } from "./execution-graph-view";
 import { svgNode } from "./knowledge";
 import { buildGraphModel, COL_GAP, filterModel, layoutModel, lineageStates, neighbourhood, NODE_H, NODE_W, PAD, ROW_GAP, scopeKey, type GraphKind, type GraphModel, type GraphNode, type GraphScope, type LineageState, type Placed } from "./knowledge-graph-model";
-import { exactIndexedTrace, experimentReference, formatRecordedDuration, formatTraceNodeDuration, formatTraceStart, formatTraceSumDuration, lookupIndexedTrace, normalizeTraceSource, recordedTraceDurationUs, recordedTraceScope, TRACE_SOURCE_KEY } from "./trace-browser";
+import { exactIndexedTrace, experimentReference, formatRecordedDuration, formatTraceNodeDuration, formatTraceStart, formatTraceSumDuration, liveTraceSessionId, lookupIndexedTrace, normalizeTraceSource, recordedTraceDurationUs, recordedTraceScope, TRACE_SOURCE_KEY } from "./trace-browser";
 import { conversationTurns, historyExtras, toolCallFacts, toolResultView, turnCostLabel } from "./session-conversation";
 import { buildFlow, discloseFlow, FLOW_COL, FLOW_LEVEL_LABEL, FLOW_ROW, FLOW_TYPE_LABEL, flowRelated, flowRootSpan, hiddenBy, recordedParent, revealFlowPath, spanCategorySource, type Flow, type FlowDisclosure, type FlowEdge, type FlowEnding, type FlowLevel, type FlowNode, type FlowType } from "./trace-flow";
 import { semanticInspector } from "./span-inspector-view";
@@ -338,8 +338,11 @@ export function createKnowledgeGraph(deps: KnowledgeGraphDeps) {
   }
   /**
    * Open one exact trace on the graph, as Executions does. Its lineage comes
-   * only from the imported index entry (passed in or found by exact ID);
-   * a trace the index does not associate opens standalone, with no edge.
+   * from the imported index entry (passed in or found by exact ID); a trace
+   * the index does not associate opens standalone, with no edge — until its
+   * live GetTrace record names a session (ensureTrace), which resolves it
+   * to that session instead. The index association, when present, is kept:
+   * it is what the trace was opened from.
    */
   function openRecordedTrace(id: string, traceSource: string, recorded?: ImportedTrace) {
     const norm = normalizeTraceSource(traceSource);
@@ -362,7 +365,24 @@ export function createKnowledgeGraph(deps: KnowledgeGraphDeps) {
     const gen = ++traceGen;
     loadedTrace = { key, state: "loading" };
     deps.getTrace(trace.id, source).then(
-      (data) => { if (gen === traceGen) { loadedTrace = { key, state: "ready", data }; view = null; draw(); } },
+      (data) => {
+        if (gen !== traceGen) return;
+        loadedTrace = { key, state: "ready", data };
+        // Trace-to-session correlation (Step 3): the live record names the
+        // session the trace actually ran in. When the imported index had no
+        // association for this trace, that session becomes the rail the
+        // flow hangs off — but only if the session node is in the drawn
+        // scope; nothing is invented when it is not (the trace stays
+        // standalone, and the panel still shows the session). An index
+        // association is never overwritten: it is what the trace was
+        // opened from, and a live/index disagreement stays visible in the
+        // panel's Session fact rather than being silently resolved.
+        if (trace && !trace.from) {
+          const sessionId = liveTraceSessionId(data);
+          if (sessionId) trace.from = `session:${sessionId}`;
+        }
+        view = null; draw();
+      },
       (e) => { if (gen === traceGen) { loadedTrace = { key, state: "error", error: errText(e) }; draw(); } },
     );
   }

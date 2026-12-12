@@ -90,6 +90,20 @@ export function describeIndexError(message: string): { text: string; state: stri
  * only. Empty fields stay absent (no level, no edge); `from` is the deepest
  * recorded level's node ID, or null when the trace has no recorded association.
  */
+/**
+ * The session a live trace ran in, from GetTrace (Trace.session_id, proto
+ * field 2, populated from the first span's session.id attribute). Blank
+ * means the server recorded no session for this trace — never fall back
+ * to another trace's session, and never to the session the IDE happened
+ * to have selected: a trace belongs to exactly the session its own
+ * record names, or to none. Callers use this to resolve an opened trace
+ * to its session when the imported index has no association for it.
+ */
+export function liveTraceSessionId(trace: Pick<Trace, "session_id"> | null | undefined): string | null {
+  const id = trace?.session_id?.trim();
+  return id ? id : null;
+}
+
 export function recordedTraceScope(t: Pick<ImportedTrace, "project" | "agent" | "session"> | null | undefined) {
   const levels: { kind: "project" | "agent" | "session"; value: string }[] = [];
   for (const kind of ["project", "agent", "session"] as const) {

@@ -145,6 +145,14 @@ export interface WeaveProgressEvent {
   message?: string;
   tool_name?: string;
   partial_content?: string;
+  /** Trace ID of the turn (loom.proto WeaveProgress.trace_id, field 25):
+      set on the terminal COMPLETED event and on the FAILED event, empty
+      on intermediate events and when no tracer recorded the turn. The SSE
+      wire is snake_case; `traceId` is accepted as a defensive alias only. */
+  trace_id?: string;
+  traceId?: string;
+  /** The turn's CostInfo on the completion event (snake_case on the wire). */
+  cost?: { total_cost_usd?: number };
   is_token_stream?: boolean;
   token_count?: number;
   is_tool_started?: boolean;

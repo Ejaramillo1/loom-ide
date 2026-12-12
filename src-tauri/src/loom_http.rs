@@ -294,10 +294,28 @@ pub struct McpTestResult {
     pub tool_count: i64,
 }
 
+/// The HITL respond endpoint caps the whole request body at 16 KiB
+/// (pkg/server/http.go: handleHumanRequestRespond, maxBodyBytes). A
+/// response longer than that can never be accepted, so it is rejected
+/// here with a plain message instead of a 413 after the round-trip.
+/// The server stays authoritative for bodies near the cap (JSON
+/// overhead counts too); this guard only catches the certainly-too-big.
+pub(crate) fn hitl_response_valid(response: &str) -> Result<(), String> {
+    if response.len() > 16 * 1024 {
+        return Err(
+            "Response is too large for the HITL endpoint (16 KiB limit). Shorten it and try again."
+                .into(),
+        );
+    }
+    Ok(())
+}
+
 /// Answer a stored HITL request (approval hold) over the gateway's
 /// POST /v1/human-requests/{id}:respond — the same store `looms hitl`
 /// resolves. The status vocabulary is validated verbatim (approved /
 /// rejected / responded); anything else is rejected before the network.
+/// The body carries exactly {status, response}: the handler rejects
+/// unknown fields, so nothing else travels.
 #[tauri::command]
 pub async fn respond_human_request(
     request_id: String,
@@ -311,9 +329,12 @@ pub async fn respond_human_request(
     if !matches!(status.as_str(), "approved" | "rejected" | "responded") {
         return Err("Status must be approved, rejected, or responded.".into());
     }
+    let response = response.unwrap_or_default();
+    let response = response.trim().to_string();
+    hitl_response_valid(&response)?;
     let body = serde_json::json!({
         "status": status,
-        "response": response.unwrap_or_default().trim(),
+        "response": response,
     });
     loom_send(
         "POST",
@@ -1179,6 +1200,16 @@ pub(crate) fn lineage_unsupported(err: &str) -> bool {
         .any(|code| err.starts_with(&format!("Loom returned HTTP {code}")))
 }
 
+/// The lineage request body. The gateway decodes with protojson, so the
+/// proto field `session_ids` (LookupSessionLineageRequest, loom.proto)
+/// travels as camelCase `sessionIds` — snake_case here would be silently
+/// dropped and the server would reject the empty request. The SSE
+/// handler's encoding/json decoder is the only snake_case surface; the
+/// gateway is not one (QC-03's lesson applied here).
+pub(crate) fn lineage_request_body(batch: &[String]) -> Value {
+    serde_json::json!({ "sessionIds": batch })
+}
+
 #[tauri::command]
 pub async fn session_lineage_lookup(
     session_ids: Vec<String>,
@@ -1195,7 +1226,7 @@ pub async fn session_lineage_lookup(
         let result = loom_send(
             "POST",
             "/v1/sessions:lookupLineage".into(),
-            Some(serde_json::json!({ "sessionIds": batch })),
+            Some(lineage_request_body(batch)),
         )
         .await
         .and_then(|value| parse_lineage_batch(batch, &value));
@@ -1267,6 +1298,27 @@ mod tests {
         assert!(parse_lineage_batch(&req, &swapped).is_err());
         assert!(parse_lineage_batch(&req, &json!({ "sessions": [] })).is_err());
         assert!(parse_lineage_batch(&req, &json!({})).is_err());
+    }
+
+    #[test]
+    fn lineage_request_body_uses_gateway_protojson_names() {
+        // The gateway decodes with protojson: `sessionIds`, never the
+        // proto field's snake_case spelling (which the gateway would
+        // silently drop, leaving an empty request). The loopback-stub
+        // test below pins the same shape on the wire.
+        let body = lineage_request_body(&ids(&["s1", "s2"]));
+        assert_eq!(body["sessionIds"], json!(["s1", "s2"]));
+        assert!(body.get("session_ids").is_none());
+        assert!(body.get("sessionIds").is_some());
+    }
+
+    #[test]
+    fn hitl_response_rejects_bodies_the_server_cannot_accept() {
+        assert!(hitl_response_valid("").is_ok());
+        assert!(hitl_response_valid("approved, thanks").is_ok());
+        assert!(hitl_response_valid(&"x".repeat(16 * 1024)).is_ok());
+        let err = hitl_response_valid(&"x".repeat(16 * 1024 + 1)).unwrap_err();
+        assert!(err.contains("16 KiB"), "{err}");
     }
 
     #[test]
