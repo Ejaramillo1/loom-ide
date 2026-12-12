@@ -193,7 +193,10 @@ async function click(sel, what, vp) {
   }
   activations.push(`${vp}: ${what} by ${p.reachable ? 'mouse' : 'keyboard (off-stage or covered)'}`);
 }
-const node = (kind, label) => `[...document.querySelectorAll('.kg-graph .kg-node[data-kind="${kind}"]')].find(n => (n.getAttribute('aria-label') || '').includes(${JSON.stringify(label)}))`;
+/** Find a graph node by label — except sessions, whose visible label is the session name (or an 8-char fallback), not the id. Sessions are located by their stable data-node-id instead. */
+const node = (kind, label) => kind === 'session'
+  ? `document.querySelector('.kg-graph .kg-node[data-node-id="session:${label}"]')`
+  : `[...document.querySelectorAll('.kg-graph .kg-node[data-kind="${kind}"]')].find(n => (n.getAttribute('aria-label') || '').includes(${JSON.stringify(label)}))`;
 
 const lineageChecks = [];
 /** Parent-session edges and lineage states as drawn; asserts only recorded parents become edges. */
