@@ -230,6 +230,7 @@ let currentNote: NoteKind | null = null;
 let artifactTab: "artifacts" | "documents" = "artifacts";
 let loomReachable = false;
 let loomVerified = false;
+let loomStatusDetail = "";
 /** True between a dropped connection and the next successful probe — the
     visible "reconnecting" state (Phase 3 acceptance: killing the server
     mid-session must never show a frozen UI or a stale "connected"). */
@@ -487,6 +488,12 @@ function withFocusRestore(fn: () => void): void {
 function isLoomConnectionError(err: unknown): boolean {
   const msg = err instanceof Error ? err.message : String(err);
   return /Loom is unavailable|Failed to fetch|NetworkError|ECONNREFUSED/i.test(msg);
+}
+
+function applyLoomStatus(status: { online: boolean; detail: string }) {
+  loomStatusDetail = status.detail;
+  setLoomReachable(status.online);
+  renderAgents();
 }
 
 function setLoomReachable(reachable: boolean) {
@@ -4110,6 +4117,27 @@ function agentActions(row: HTMLElement, agent: Agent) {
 function renderAgents() {
   const list = $("#agents-list");
   list.innerHTML = "";
+  const bridge = document.createElement("div");
+  bridge.className = "flat-row agent-row bridge-agent-row";
+  const bridgeHead = document.createElement("div");
+  bridgeHead.className = "ev-head";
+  const bridgeDot = document.createElement("span");
+  bridgeDot.className = `agent-dot ${!loomStatusKnown ? "stopped" : loomReachable ? "running" : "error"}`;
+  bridgeDot.title = !loomStatusKnown ? "checking" : loomReachable ? "gateway online" : "gateway offline";
+  const bridgeName = document.createElement("strong");
+  bridgeName.textContent = "Loom brain — ggabrain (Kaggle bridge)";
+  bridgeHead.append(bridgeDot, bridgeName);
+  const bridgeDetail = document.createElement("p");
+  bridgeDetail.className = "agent-detail";
+  const probe = loomStatusDetail || (loomReachable ? "Health probe succeeded." : "Health probe failed.");
+  const gateway = !loomStatusKnown
+    ? "Gateway check pending."
+    : loomReachable
+      ? `Gateway online. ${probe}`
+      : `Gateway offline. Probe: ${probe}`;
+  bridgeDetail.textContent = `${gateway} ggabrain is a local Go process, not a registered workspace agent.`;
+  bridge.append(bridgeHead, bridgeDetail);
+  list.append(bridge);
   if (agents.length === 0) {
     // D9: one line stating what is missing plus the next step.
     const empty = document.createElement("div");
@@ -5141,8 +5169,39 @@ function renderAgentDetail(): HTMLElement {
 
 let knowledgeEvidenceHost: HTMLElement | null = null;
 
+function appendBridgeReplayEvidence(list: HTMLElement) {
+  const row = document.createElement("div");
+  row.className = "flat-row bridge-evidence-row";
+  const head = document.createElement("div");
+  head.className = "ev-head";
+  const title = document.createElement("strong");
+  title.textContent = "Generalist Gaming Agent — bridge replay runs";
+  const kind = document.createElement("span");
+  kind.className = "ev-kind";
+  kind.textContent = "Observed";
+  head.append(title, kind);
+  const detail = document.createElement("p");
+  detail.className = "ev-detail";
+  detail.textContent = "bridge/replay/replay-result-{fast,stale,down}.json · mirror: ~/.loom/capture/gga-runs/";
+  const actions = document.createElement("div");
+  actions.className = "bridge-evidence-actions";
+  for (const scenario of ["fast", "stale", "down"] as const) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "btn ghost small";
+    button.textContent = `Open ${scenario}`;
+    button.addEventListener("click", () => openReplayFile(scenario));
+    actions.append(button);
+  }
+  row.append(head, detail, actions);
+  list.append(row);
+}
+
 function renderEvidence() {
-  const list = knowledgeEvidenceHost ?? $("#evidence-list");
+  const bridgeHost = $("#bridge-evidence-host");
+  bridgeHost.replaceChildren();
+  appendBridgeReplayEvidence(bridgeHost);
+  const list = knowledgeEvidenceHost ?? document.querySelector<HTMLElement>("#evidence-list");
   if (!list) return;
   list.innerHTML = "";
   const items = evidenceItems();
@@ -6154,7 +6213,7 @@ function finishStream(
       window.setTimeout(() => {
         void getLoomStatus().then((s) => {
           loomReconnecting = false;
-          setLoomReachable(s.online);
+          applyLoomStatus(s);
         });
       }, 3000);
     }
@@ -7120,10 +7179,34 @@ const dirCache = new Map<string, DirEntry[]>();
 const expandedDirs = new Set<string>();
 let openFilePath: string | null = null;
 let openFileOriginal: string | null = null;
+let openFileReadOnly = false;
+let codeBrowserTab: "workspace" | "bridge" = "workspace";
 let workspaceInfo: WorkspaceInfo | null = null;
 let documentRequest = 0;
 let saveInFlight: Promise<boolean> | null = null;
 let folderOpening = false;
+
+interface BridgeFile {
+  path: string;
+  mirror?: string;
+}
+
+const BRIDGE_FILES: BridgeFile[] = [
+  { path: "bridge/DESIGN.md", mirror: "documentation/gga-bridge/DESIGN.md" },
+  { path: "bridge/WORKBENCH.md", mirror: "documentation/gga-bridge/WORKBENCH.md" },
+  { path: "bridge/gga_brain.go", mirror: "artifacts/gga-bridge/gga_brain.go" },
+  { path: "bridge/loom_brain.py", mirror: "artifacts/gga-bridge/loom_brain.py" },
+  { path: "bridge/reference/README.md" },
+  { path: "bridge/reference/agent.py", mirror: "artifacts/gga-bridge/agent.py" },
+  { path: "bridge/reference/debug_recorder.py", mirror: "artifacts/gga-bridge/debug_recorder.py" },
+  { path: "bridge/replay/README.md", mirror: "artifacts/gga-bridge/replay/README.md" },
+  { path: "bridge/replay/gen_run.py", mirror: "artifacts/gga-bridge/replay/gen_run.py" },
+  { path: "bridge/replay/mock_gateway.py", mirror: "artifacts/gga-bridge/replay/mock_gateway.py" },
+  { path: "bridge/replay/replay-result-down.json", mirror: "capture/gga-runs/replay-result-down.json" },
+  { path: "bridge/replay/replay-result-fast.json", mirror: "capture/gga-runs/replay-result-fast.json" },
+  { path: "bridge/replay/replay-result-stale.json", mirror: "capture/gga-runs/replay-result-stale.json" },
+  { path: "bridge/replay/run_replay.py", mirror: "artifacts/gga-bridge/replay/run_replay.py" },
+];
 
 // The Monaco editor instance for Code mode, created lazily on first open.
 let codeEditor: CodeEditor | null = null;
@@ -7237,6 +7320,29 @@ async function submitFileCreation(event: SubmitEvent) {
 function renderFileTree() {
   const tree = $("#file-tree");
   tree.innerHTML = "";
+  if (codeBrowserTab === "bridge") {
+    const note = document.createElement("p");
+    note.className = "bridge-file-note";
+    note.textContent = "Read-only files from generalist-gaming-agent/bridge; open the game repo or its ~/.loom mirror as the workspace.";
+    tree.append(note);
+    for (const file of BRIDGE_FILES) {
+      const row = document.createElement("div");
+      row.className = "tree-row bridge-file-row";
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "tree-btn bridge-file-btn";
+      button.classList.toggle("selected", openFilePath === file.path || (file.mirror !== undefined && openFilePath === file.mirror));
+      const name = document.createElement("span");
+      name.className = "tree-name";
+      name.textContent = file.path;
+      button.title = file.mirror ? `${file.path} · mirror: ${file.mirror}` : file.path;
+      button.append(name);
+      button.addEventListener("click", () => { void openBridgeFile(file); });
+      row.append(button);
+      tree.append(row);
+    }
+    return;
+  }
   const root = dirCache.get("") ?? [];
   if (root.length === 0) {
     const empty = document.createElement("p");
@@ -7342,8 +7448,10 @@ async function openFile(path: string) {
     if (request !== documentRequest) return;
     openFilePath = path;
     openFileOriginal = text;
+    openFileReadOnly = false;
     currentNote = null;
     ensureCodeEditor();
+    codeEditor!.updateOptions({ readOnly: false });
     setEditorValue(text);
     setCodeLanguage(codeEditor!, languageForPath(path));
     $("#code-error").hidden = true;
@@ -7353,6 +7461,59 @@ async function openFile(path: string) {
     if (request !== documentRequest) return;
     showEditorError(error);
   }
+}
+
+async function openBridgeFile(file: BridgeFile) {
+  const request = ++documentRequest;
+  if (!await saveNote() || request !== documentRequest) return;
+  const candidates = file.mirror ? [file.path, file.mirror] : [file.path];
+  let foundPath: string | null = null;
+  let text: string | null = null;
+  for (const candidate of candidates) {
+    try {
+      text = await readFile(candidate);
+      foundPath = candidate;
+      break;
+    } catch {
+      /* Try the canonical path, then the documented ~/.loom mirror. */
+    }
+  }
+  if (text === null || foundPath === null) {
+    showEditorError(new Error(`Could not open ${file.path}. Open the generalist-gaming-agent folder or its ~/.loom mirror as the workspace, then try again.`));
+    return;
+  }
+  if (request !== documentRequest) return;
+  openFilePath = foundPath;
+  openFileOriginal = text;
+  openFileReadOnly = true;
+  currentNote = null;
+  ensureCodeEditor();
+  codeEditor!.updateOptions({ readOnly: true });
+  setEditorValue(text);
+  setCodeLanguage(codeEditor!, languageForPath(foundPath));
+  $("#code-error").hidden = true;
+  renderEditor();
+  renderFileTree();
+}
+
+function setCodeBrowserTab(tab: "workspace" | "bridge") {
+  codeBrowserTab = tab;
+  const workspace = $("#workspace-files-tab");
+  const bridge = $("#bridge-files-tab");
+  workspace.classList.toggle("active", tab === "workspace");
+  bridge.classList.toggle("active", tab === "bridge");
+  workspace.setAttribute("aria-selected", String(tab === "workspace"));
+  bridge.setAttribute("aria-selected", String(tab === "bridge"));
+  $("#workspace-file-actions").hidden = tab !== "workspace";
+  renderFileTree();
+}
+
+function openReplayFile(name: "fast" | "stale" | "down") {
+  const file = BRIDGE_FILES.find((item) => item.path.endsWith(`replay-result-${name}.json`));
+  if (!file) return;
+  setCodeBrowserTab("bridge");
+  setMode("code");
+  void openBridgeFile(file);
 }
 
 async function loadWorkspaceTree() {
@@ -7445,6 +7606,9 @@ function initWorkspaceExplorer() {
     expandedDirs.clear();
     void loadWorkspaceTree();
   });
+  $("#workspace-files-tab").addEventListener("click", () => setCodeBrowserTab("workspace"));
+  $("#bridge-files-tab").addEventListener("click", () => setCodeBrowserTab("bridge"));
+  setCodeBrowserTab("workspace");
   void loadWorkspaceTree();
 }
 
@@ -8242,13 +8406,19 @@ function renderEditor() {
     requestAnimationFrame(() => codeEditor?.layout());
   }
   $("#code-path").hidden = true;
+  const save = $("#code-save") as HTMLButtonElement;
+  save.disabled = openFileReadOnly;
+  save.textContent = openFileReadOnly ? "Read only" : "Save";
+  save.title = openFileReadOnly
+    ? "Bridge files open from the game repo or ~/.loom mirror and cannot be edited here."
+    : "";
 }
 
 function markEditorDirty() {
   const title = document.getElementById("open-file-title");
   if (title) {
     const name = openFilePath ? workspaceLabel(openFilePath) : NOTE_DOCS.find((note) => note.kind === currentNote)?.title;
-    const dirty = openFilePath !== null && getEditorValue() !== openFileOriginal;
+    const dirty = !openFileReadOnly && openFilePath !== null && getEditorValue() !== openFileOriginal;
     title.textContent = `${name ?? ""}${dirty ? " •" : ""}`;
   }
 }
@@ -8256,7 +8426,9 @@ function markEditorDirty() {
 function clearEditor() {
   openFilePath = null;
   openFileOriginal = null;
+  openFileReadOnly = false;
   currentNote = null;
+  codeEditor?.updateOptions({ readOnly: false });
   if (codeEditor) setEditorValue("");
   $("#code-error").hidden = true;
   $("#code-saved").hidden = true;
@@ -8270,6 +8442,7 @@ async function closeFile() {
 
 function saveNote(): Promise<boolean> {
   if (saveInFlight) return saveInFlight;
+  if (openFileReadOnly) return Promise.resolve(true);
   if (!openFilePath && !currentNote) return Promise.resolve(true);
   if (openFilePath && getEditorValue() === openFileOriginal) return Promise.resolve(true);
   const path = openFilePath;
@@ -8308,7 +8481,9 @@ async function openNote(kind: NoteKind) {
   currentNote = kind;
   openFilePath = null;
   openFileOriginal = null;
+  openFileReadOnly = false;
   ensureCodeEditor();
+  codeEditor!.updateOptions({ readOnly: false });
   setEditorValue(localStorage.getItem(noteKey(kind)) ?? "");
   setCodeLanguage(codeEditor!, "markdown");
   renderEditor();
@@ -8653,7 +8828,7 @@ async function init() {
   // not flash "offline" while the server is actually up.
   try {
     const status = await getLoomStatus();
-    setLoomReachable(status.online);
+    applyLoomStatus(status);
   } catch {
     setLoomReachable(false);
   }
@@ -8809,7 +8984,7 @@ async function init() {
 
   // The header pill is also the re-check control: click to probe again.
   $("#loom-status").addEventListener("click", () => {
-    void getLoomStatus().then((s) => setLoomReachable(s.online));
+    void getLoomStatus().then(applyLoomStatus);
   });
   $("#session-delete").addEventListener("click", () => { void deleteSelectedSession(); });
   $("#session-resume").addEventListener("click", () => { void resumeSelectedSession(); });
@@ -8821,7 +8996,7 @@ async function init() {
   // re-check after a stream error stays for its faster first response.
   window.setInterval(() => {
     if (document.hidden || !loomStatusKnown || loomReachable) return;
-    void getLoomStatus().then((s) => setLoomReachable(s.online));
+    void getLoomStatus().then(applyLoomStatus);
   }, 10000);
 
   // Provider A/B and workflow schedules.
