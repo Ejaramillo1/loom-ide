@@ -130,6 +130,34 @@ struct State {
     /// Imported-trace reads answered by the database / by the archive.
     db_reads: u64,
     archive_reads: u64,
+    /// Listing/overview requests answered by the database / by the index.
+    db_listings: u64,
+    index_listings: u64,
+    /// Live traces stored, failed to store, and served from the database
+    /// because Loom could not.
+    live_captures: u64,
+    live_capture_failures: u64,
+    live_fallback_reads: u64,
+    last_capture: Option<Value>,
+}
+
+fn bump(f: impl FnOnce(&mut State)) {
+    if let Ok(mut st) = state().lock() {
+        f(&mut st);
+    }
+}
+
+/// Database errors after which the caller should use the archive/index.
+fn db_cannot_answer(e: &str) -> bool {
+    [
+        "TRACE_DB_NOT_MIGRATED",
+        "TRACE_DB_UNAVAILABLE",
+        "TRACE_DB_INIT_FAILED",
+        "TRACE_DB_TIMEOUT",
+        "TRACE_DB_NOT_INSTALLED",
+    ]
+    .iter()
+    .any(|c| e.starts_with(c))
 }
 
 fn note_read(from_db: bool) {
@@ -346,18 +374,147 @@ pub(crate) fn migrated_trace(
                 .map(Some)
                 .map_err(|e| format!("TRACE_DB_CORRUPT: unexpected trace shape: {e}"))
         }
-        Err(e)
-            if e.starts_with("TRACE_DB_NOT_MIGRATED")
-                || e.starts_with("TRACE_DB_UNAVAILABLE")
-                || e.starts_with("TRACE_DB_INIT_FAILED")
-                || e.starts_with("TRACE_DB_TIMEOUT") =>
-        {
+        Err(e) if db_cannot_answer(&e) => {
             log::warn!("Trace database cannot answer; reading the archive: {e}");
             note_read(false);
             Ok(None)
         }
         Err(e) => Err(e),
     }
+}
+
+/// A listing op (`list`, `groups`) for the active archive. `Ok(None)` when
+/// the database cannot answer for it, so the JSONL index answers.
+pub(crate) fn listing(
+    app_data: &Path,
+    archive: &Path,
+    mut req: Value,
+) -> Result<Option<Value>, String> {
+    if sidecar_binary().is_none() {
+        bump(|s| s.index_listings += 1);
+        return Ok(None);
+    }
+    req["install_id"] = json!(installation_id(app_data)?);
+    req["archive_path"] = json!(archive.to_string_lossy());
+    match request(app_data, req, READ_TIMEOUT) {
+        Ok(v) => {
+            bump(|s| s.db_listings += 1);
+            Ok(Some(v))
+        }
+        Err(e) if db_cannot_answer(&e) => {
+            bump(|s| s.index_listings += 1);
+            Ok(None)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// The stored live source for a Loom address and the identity this app
+/// presents to it. Loom only serves a trace to the caller that produced it,
+/// so captures are kept per identity: a copy captured under one
+/// LOOM_SERVER_TOKEN is never served under another. Only a short SHA-256
+/// fingerprint of the token is stored, never the token.
+fn live_source(addr: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let token = std::env::var("LOOM_SERVER_TOKEN")
+        .ok()
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty());
+    let digest = Sha256::digest(token.as_deref().unwrap_or("anonymous").as_bytes());
+    let fp: String = digest.iter().take(8).map(|b| format!("{b:02x}")).collect();
+    format!("live:{addr}:u{fp}")
+}
+
+/// Stores a trace Loom just served, off the caller's path. A capture
+/// replaces the stored copy of that trace, so re-reading a growing trace
+/// keeps one row per span.
+pub(crate) fn capture_live_in_background(app_data: PathBuf, addr: String, trace: Value) {
+    if sidecar_binary().is_none() {
+        return;
+    }
+    std::thread::spawn(move || {
+        let _ = capture_live(&app_data, &addr, trace);
+    });
+}
+
+fn capture_live(app_data: &Path, addr: &str, trace: Value) -> Result<Value, String> {
+    let install_id = installation_id(app_data)?;
+    let r = request(
+        app_data,
+        json!({ "op": "capture", "install_id": install_id, "source_id": live_source(addr), "trace": trace }),
+        READ_TIMEOUT,
+    );
+    match &r {
+        Ok(v) => bump(|s| {
+            s.live_captures += 1;
+            s.last_capture = Some(v.clone());
+        }),
+        Err(e) => {
+            log::warn!("Live trace capture failed: {e}");
+            bump(|s| {
+                s.live_capture_failures += 1;
+                s.last_capture = Some(json!({ "error": e }));
+            })
+        }
+    }
+    r
+}
+
+/// Whether a failed Loom trace read may be answered from a stored capture:
+/// yes when Loom is unreachable or no longer holds the trace; never when it
+/// refused the caller (401/403) or rejected the request.
+pub(crate) fn live_fallback_allowed(err: &str) -> bool {
+    match err
+        .split("Loom returned HTTP ")
+        .nth(1)
+        .and_then(|r| r.split(|c: char| !c.is_ascii_digit()).next())
+        .and_then(|d| d.parse::<u16>().ok())
+    {
+        Some(status) => matches!(status, 404 | 502 | 503 | 504),
+        None => true,
+    }
+}
+
+/// A previously captured copy of a live trace, read from the database.
+pub(crate) fn live_trace(
+    app_data: &Path,
+    addr: &str,
+    trace_id: &str,
+) -> Result<Option<crate::Trace>, String> {
+    if sidecar_binary().is_none() {
+        return Ok(None);
+    }
+    let install_id = installation_id(app_data)?;
+    let req = json!({ "op": "get_trace", "install_id": install_id, "trace_id": trace_id, "source_id": live_source(addr) });
+    match request(app_data, req, READ_TIMEOUT) {
+        Ok(v) => {
+            let mut t: crate::Trace = serde_json::from_value(v["trace"].clone())
+                .map_err(|e| format!("TRACE_DB_CORRUPT: unexpected trace shape: {e}"))?;
+            t.read_from = Some(format!(
+                "trace database (live capture from {addr}; Loom could not serve it)"
+            ));
+            bump(|s| s.live_fallback_reads += 1);
+            Ok(Some(t))
+        }
+        Err(e) if db_cannot_answer(&e) || e.starts_with("TRACE_DB_NOT_FOUND") => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// Starts the sidecar in the background so the first trace read does not
+/// wait for it (the first launch of a newly installed binary can take tens
+/// of seconds while Windows scans it).
+pub(crate) fn prewarm(app_data: PathBuf) {
+    if sidecar_binary().is_none() {
+        return;
+    }
+    std::thread::spawn(move || {
+        let t = Instant::now();
+        match request(&app_data, json!({ "op": "ping" }), START_TIMEOUT) {
+            Ok(_) => log::info!("Trace database ready in {} ms", t.elapsed().as_millis()),
+            Err(e) => log::warn!("Trace database did not start: {e}"),
+        }
+    });
 }
 
 #[derive(Serialize)]
@@ -374,6 +531,12 @@ pub struct TraceDbStatus {
     last_progress: Option<Value>,
     db_reads: u64,
     archive_reads: u64,
+    db_listings: u64,
+    index_listings: u64,
+    live_captures: u64,
+    live_capture_failures: u64,
+    live_fallback_reads: u64,
+    last_capture: Option<Value>,
     database: Option<Value>,
 }
 
@@ -420,6 +583,12 @@ pub async fn trace_db_status(app: tauri::AppHandle) -> Result<TraceDbStatus, Str
             last_progress: st.last_progress.clone(),
             db_reads: st.db_reads,
             archive_reads: st.archive_reads,
+            db_listings: st.db_listings,
+            index_listings: st.index_listings,
+            live_captures: st.live_captures,
+            live_capture_failures: st.live_capture_failures,
+            live_fallback_reads: st.live_fallback_reads,
+            last_capture: st.last_capture.clone(),
             database,
         })
     })
@@ -435,6 +604,29 @@ pub async fn trace_db_import(app: tauri::AppHandle) -> Result<Value, String> {
         let archive = crate::trace_index::installed_traces_path(&data)?
             .ok_or("TRACE_ARCHIVE_NOT_INSTALLED: No complete saved trace archive is installed.")?;
         import_archive(&data, &archive)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Fetches a live trace from the connected Loom and stores it, for the
+/// chat path once a reply names its trace.
+#[tauri::command]
+pub async fn capture_live_trace(app: tauri::AppHandle, trace_id: String) -> Result<Value, String> {
+    let data = app_data(&app)?;
+    if trace_id.trim().is_empty() {
+        return Err("No trace ID provided.".into());
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        if sidecar_binary().is_none() {
+            return Err(
+                "TRACE_DB_NOT_INSTALLED: no loom-trace-db binary configured or found".to_string(),
+            );
+        }
+        let addr = crate::loom_addr();
+        let path = format!("/v1/traces/{}", crate::percent_encode(&trace_id));
+        let value = crate::loom_request_at(&addr, "GET", &path, None, &[])?;
+        capture_live(&data, &addr, value)
     })
     .await
     .map_err(|e| e.to_string())?
@@ -510,6 +702,42 @@ mod tests {
             "{not json",
             "evidence is never rewritten"
         );
+    }
+
+    #[test]
+    fn live_sources_are_scoped_by_caller_identity() {
+        // SAFETY: tests in this module do not read the variable concurrently.
+        unsafe { std::env::remove_var("LOOM_SERVER_TOKEN") };
+        let anon = live_source("127.0.0.1:5006");
+        unsafe { std::env::set_var("LOOM_SERVER_TOKEN", "token-a") };
+        let a = live_source("127.0.0.1:5006");
+        unsafe { std::env::set_var("LOOM_SERVER_TOKEN", "token-b") };
+        let b = live_source("127.0.0.1:5006");
+        unsafe { std::env::remove_var("LOOM_SERVER_TOKEN") };
+        assert!(
+            anon.starts_with("live:127.0.0.1:5006:u")
+                && anon.len() == "live:127.0.0.1:5006:u".len() + 16
+        );
+        assert!(anon != a && a != b, "each identity gets its own source");
+        assert!(!a.contains("token-a"), "the token is never stored");
+    }
+
+    #[test]
+    fn live_fallback_only_when_loom_cannot_serve() {
+        assert!(live_fallback_allowed(
+            "Loom is unavailable at 127.0.0.1:5006. connection timed out"
+        ));
+        assert!(live_fallback_allowed(
+            "Loom returned HTTP 404: trace not found"
+        ));
+        assert!(live_fallback_allowed("Loom returned HTTP 503: unavailable"));
+        assert!(!live_fallback_allowed(
+            "Loom returned HTTP 403: not the trace owner"
+        ));
+        assert!(!live_fallback_allowed(
+            "Loom returned HTTP 401: not authorized"
+        ));
+        assert!(!live_fallback_allowed("Loom returned HTTP 400: bad id"));
     }
 
     #[test]

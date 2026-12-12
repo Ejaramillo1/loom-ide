@@ -1318,6 +1318,10 @@ export interface Trace {
   /** null when not reported. */
   total_duration_ms: number | null;
   total_cost?: HistoryCost | null;
+  /** Where the Desktop read this copy: the connected Loom, the trace
+   *  database (and which source), or the JSONL archive. Absent when the
+   *  backend that served it predates the field. */
+  read_from?: string;
 }
 
 // ---- Artifact detail and statistics (real Loom server) ----
@@ -1402,6 +1406,13 @@ export interface ImportedTraceQuery {
 
 export async function listImportedTraces(query: ImportedTraceQuery): Promise<ImportedTracePage> {
   return invokeCmd<ImportedTracePage>("list_imported_traces", { query });
+}
+
+/** Store a live trace (named by a chat reply) in the trace database so it
+ *  survives Loom restarts and Loom's in-memory trace limit. Best-effort:
+ *  errors are for diagnostics only. */
+export async function captureLiveTrace(traceId: string): Promise<unknown> {
+  return invokeCmd<unknown>("capture_live_trace", { traceId });
 }
 
 /** Copy an existing imported archive into installation-owned storage. */

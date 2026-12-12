@@ -1486,7 +1486,7 @@ export function createKnowledgeGraph(deps: KnowledgeGraphDeps) {
       fact("Active stops", (flow?.nodes.length ?? 0).toLocaleString());
       if (flow?.errors) fact("Failed spans", String(flow.errors));
       fact("Experiment reference", experimentReference(trace!.info));
-      fact("Read from", source || "connected Loom");
+      fact("Read from", data.read_from || source || "connected Loom");
       side.append(facts, el("p", "Loom sums each span's whole milliseconds, including nested or overlapping spans; this is not elapsed time.", "kg-hint"), el("p", "Muted stops show recorded context. Select an active stop to inspect it and activate its immediate connections.", "kg-hint"));
       actions.append(close); side.append(actions);
       return side;

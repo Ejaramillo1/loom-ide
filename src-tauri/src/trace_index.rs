@@ -165,7 +165,7 @@ struct Entry {
     referenced: bool,
 }
 
-#[derive(Clone, Serialize, Debug, PartialEq)]
+#[derive(Clone, Serialize, Debug, PartialEq, Deserialize)]
 pub struct Facet {
     pub value: String,
     pub count: usize,
@@ -440,6 +440,76 @@ fn scan_references(dir: &Path, by_id: &HashMap<String, usize>) -> HashSet<usize>
 }
 
 /// Exactly-32-character hex runs (trace IDs).
+/// Every 32-hex token in the reference files (experiment notes and
+/// results), canonicalised. The database listing marks traces referenced
+/// with these, as `scan_references` does for the JSONL index. Cached for a
+/// minute so paging does not rescan the directory.
+fn reference_tokens() -> Vec<String> {
+    static CACHE: Mutex<Option<(PathBuf, Instant, Vec<String>)>> = Mutex::new(None);
+    let Some(dir) = references_dir() else {
+        return Vec::new();
+    };
+    if let Ok(c) = CACHE.lock() {
+        if let Some((d, at, tokens)) = c.as_ref() {
+            if *d == dir && at.elapsed() < std::time::Duration::from_secs(60) {
+                return tokens.clone();
+            }
+        }
+    }
+    let mut out = HashSet::new();
+    let mut stack = vec![dir.clone()];
+    while let Some(d) = stack.pop() {
+        let Ok(read) = std::fs::read_dir(&d) else {
+            continue;
+        };
+        for item in read.flatten() {
+            let path = item.path();
+            let Ok(meta) = item.metadata() else { continue };
+            if meta.is_dir() {
+                let name = item.file_name();
+                if !matches!(
+                    name.to_string_lossy().as_ref(),
+                    ".git" | "node_modules" | "target" | ".venv"
+                ) {
+                    stack.push(path);
+                }
+                continue;
+            }
+            if meta.len() > MAX_REFERENCE_FILE {
+                continue;
+            }
+            let mut bytes = Vec::new();
+            if std::fs::File::open(&path)
+                .and_then(|mut f| f.read_to_end(&mut bytes))
+                .is_ok()
+            {
+                for token in hex_tokens(&bytes) {
+                    out.insert(canonical_trace_id(token).into_owned());
+                }
+            }
+        }
+    }
+    let tokens: Vec<String> = out.into_iter().collect();
+    if let Ok(mut c) = CACHE.lock() {
+        *c = Some((dir, Instant::now(), tokens.clone()));
+    }
+    tokens
+}
+
+/// Runs a listing op against the trace database for the active archive.
+/// None: the database cannot answer for it (not installed, unavailable, or
+/// the archive not migrated), and the JSONL index answers instead.
+fn db_listing(
+    app_data: &Path,
+    mut req: serde_json::Value,
+) -> Result<Option<(PathBuf, serde_json::Value)>, String> {
+    let Some(path) = installed_path(app_data)? else {
+        return Ok(None);
+    };
+    req["referenced"] = serde_json::json!(reference_tokens());
+    Ok(crate::trace_db::listing(app_data, &path, req)?.map(|v| (path, v)))
+}
+
 fn hex_tokens(bytes: &[u8]) -> Vec<&str> {
     let is_hex = |b: u8| b.is_ascii_hexdigit();
     let mut out = Vec::new();
@@ -867,7 +937,8 @@ pub(crate) fn archived_trace(app_data: &Path, trace_id: &str) -> Result<crate::T
     let path = installed_path(app_data)?
         .ok_or("TRACE_ARCHIVE_NOT_INSTALLED: No complete saved trace archive is installed.")?;
     // Once this archive is migrated, the trace database is authoritative.
-    if let Some(trace) = crate::trace_db::migrated_trace(app_data, &path, trace_id)? {
+    if let Some(mut trace) = crate::trace_db::migrated_trace(app_data, &path, trace_id)? {
+        trace.read_from = Some("trace database (saved archive)".into());
         return Ok(trace);
     }
     let index = load_index_path(path.clone())?;
@@ -922,6 +993,7 @@ pub(crate) fn archived_trace(app_data: &Path, trace_id: &str) -> Result<crate::T
         spans,
         total_duration_ms: Some(total_duration_ms),
         total_cost: None,
+        read_from: Some("saved archive (JSONL)".into()),
     })
 }
 #[derive(Deserialize, Default, Debug)]
@@ -938,7 +1010,7 @@ pub struct TraceQuery {
     pub limit: Option<usize>,
 }
 
-#[derive(Serialize, Debug)]
+#[derive(Serialize, Deserialize, Debug)]
 pub struct ImportedTrace {
     pub trace_id: String,
     pub root_name: String,
@@ -952,9 +1024,11 @@ pub struct ImportedTrace {
     pub referenced: bool,
 }
 
-#[derive(Serialize, Debug)]
+#[derive(Serialize, Deserialize, Debug)]
 pub struct TracePage {
+    #[serde(default)]
     pub source_path: String,
+    #[serde(default)]
     pub references_dir: Option<String>,
     pub referenced_count: usize,
     pub total_traces: usize,
@@ -1051,7 +1125,7 @@ const MAX_OVERVIEW_GROUPS: usize = 1500;
 
 /// Traces counted per recorded (project, agent, session) combination. Empty
 /// strings mean the spans carried no such attribute; nothing is inferred.
-#[derive(Serialize, Debug, PartialEq)]
+#[derive(Serialize, Deserialize, Debug, PartialEq)]
 pub struct TraceGroup {
     pub project: String,
     pub agent: String,
@@ -1061,8 +1135,9 @@ pub struct TraceGroup {
     pub latest_start_us: i64,
 }
 
-#[derive(Serialize, Debug)]
+#[derive(Serialize, Deserialize, Debug)]
 pub struct TraceOverview {
+    #[serde(default)]
     pub source_path: String,
     pub total_traces: usize,
     pub total_spans: usize,
@@ -1143,9 +1218,16 @@ fn grouped_index(index: &Index, scope: &GroupScope, offset: usize, limit: usize)
 #[tauri::command]
 pub async fn imported_trace_overview(app: tauri::AppHandle) -> Result<TraceOverview, String> {
     let data = app_data(&app)?;
-    tauri::async_runtime::spawn_blocking(move || Ok(overview_index(&*load_index(&data)?)))
-        .await
-        .map_err(|e| e.to_string())?
+    tauri::async_runtime::spawn_blocking(move || {
+        if let Some((path, v)) = db_listing(&data, serde_json::json!({ "op": "groups", "scope": {}, "offset": 0, "limit": MAX_OVERVIEW_GROUPS }))? {
+            let mut o: TraceOverview = serde_json::from_value(v).map_err(|e| format!("TRACE_DB_CORRUPT: {e}"))?;
+            o.source_path = path.display().to_string();
+            return Ok(o);
+        }
+        Ok(overview_index(&*load_index(&data)?))
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// Page the groups of one drill-down scope (project, and optionally an agent
@@ -1161,6 +1243,13 @@ pub async fn imported_trace_project(
 ) -> Result<TraceOverview, String> {
     let data = app_data(&app)?;
     tauri::async_runtime::spawn_blocking(move || {
+        let (offset, limit) = (offset.unwrap_or(0), limit.unwrap_or(100).clamp(1, MAX_PAGE));
+        let req = serde_json::json!({ "op": "groups", "scope": { "project": project, "agent": agent, "session": session }, "offset": offset, "limit": limit });
+        if let Some((path, v)) = db_listing(&data, req)? {
+            let mut o: TraceOverview = serde_json::from_value(v).map_err(|e| format!("TRACE_DB_CORRUPT: {e}"))?;
+            o.source_path = path.display().to_string();
+            return Ok(o);
+        }
         let scope = GroupScope {
             project: project.as_deref(),
             agent: agent.as_deref(),
@@ -1169,8 +1258,8 @@ pub async fn imported_trace_project(
         Ok(grouped_index(
             &*load_index(&data)?,
             &scope,
-            offset.unwrap_or(0),
-            limit.unwrap_or(100).clamp(1, MAX_PAGE),
+            offset,
+            limit,
         ))
     })
     .await
@@ -1185,8 +1274,19 @@ pub async fn list_imported_traces(
 ) -> Result<TracePage, String> {
     let data = app_data(&app)?;
     tauri::async_runtime::spawn_blocking(move || {
+        let query = query.unwrap_or_default();
+        let req = serde_json::json!({ "op": "list", "query": {
+            "search": query.search, "traceId": query.trace_id, "project": query.project, "agent": query.agent,
+            "session": query.session, "referencedOnly": query.referenced_only, "offset": query.offset, "limit": query.limit,
+        } });
+        if let Some((path, v)) = db_listing(&data, req)? {
+            let mut page: TracePage = serde_json::from_value(v).map_err(|e| format!("TRACE_DB_CORRUPT: {e}"))?;
+            page.source_path = path.display().to_string();
+            page.references_dir = references_dir().map(|d| d.display().to_string());
+            return Ok(page);
+        }
         let index = load_index(&data)?;
-        Ok(query_index(&index, &query.unwrap_or_default()))
+        Ok(query_index(&index, &query))
     })
     .await
     .map_err(|e| e.to_string())?
