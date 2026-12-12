@@ -37,6 +37,57 @@ it("keeps trace payloads in the keyboard-focusable inspector scroll area", async
   expect(/#inspector-trace:focus-visible\s*\{[^}]*outline:/.test(styleCss)).toBe(true);
 });
 
+it("reports a blank trace level even when other graph nodes are visible", async () => {
+  const { readFileSync } = await import(/* @vite-ignore */ "node:fs" as string);
+  const script: string = readFileSync(new URL("../scripts/graph-shots.mjs", import.meta.url), "utf8");
+  const captureCode = script.slice(script.indexOf("async function capture("), script.indexOf("\nconst centre ="));
+  const failures: string[] = [];
+  const measured = {
+    card: null, tracePanel: { outsideStage: true, overflowTabs: [] }, selVisible: null,
+    crumbs: 0, ownership: { redundant: [] }, huds: 0,
+    header: { aboveStage: true, graphHeadInHeader: true, rect: { t: 0, b: 1 }, sourceDetails: true,
+      parts: Object.fromEntries(["title", "tabs", "actions", "sources", "zoom"].map((key) => [key, true])) },
+    stage: { t: 0, b: 100 }, scope: {}, visible: 1, visibleFlow: 0,
+  };
+  const capture = new Function("sleep", "evaluate", "command", "writeFile", "join", "out", "shots", "failures", "checks", "MEASURE",
+    `${captureCode}\nreturn capture;`)(
+    async () => {}, async () => measured, async () => ({ data: "" }), async () => {}, (...paths: string[]) => paths.join("/"),
+    "", [], failures, [], "",
+  );
+  await capture("desktop", "7g-level-all", { flow: true, visibleFlow: true });
+  expect(failures).toContain("desktop/7g-level-all: no active trace stops visible");
+  failures.length = 0;
+  measured.visibleFlow = 1;
+  await capture("desktop", "7g-level-all", { flow: true, visibleFlow: true });
+  expect(failures).toEqual([]);
+});
+
+it("counts only visible active trace stops in screenshot measurements", async () => {
+  const { readFileSync } = await import(/* @vite-ignore */ "node:fs" as string);
+  const script: string = readFileSync(new URL("../scripts/graph-shots.mjs", import.meta.url), "utf8");
+  const measure = script.slice(script.indexOf("const MEASURE = `") + "const MEASURE = `".length, script.indexOf("`;\n\nasync function capture"));
+  const rect = (left: number) => ({ left, top: 0, right: left + 10, bottom: 10, width: 10, height: 10 });
+  const node = (left: number, kind: "lineage" | "backdrop" | "active") => ({
+    dataset: {}, getAttribute: () => "", matches: (selector: string) => {
+      expect(selector).toBe(".kg-flow-node:not(.kg-backdrop)");
+      return kind === "active";
+    },
+    querySelectorAll: () => [{ tagName: "circle", getBoundingClientRect: () => rect(left) }],
+  });
+  const nodes = [node(5, "lineage"), node(5, "backdrop"), node(200, "active")];
+  const stageRect = { left: 0, top: 0, right: 100, bottom: 100, width: 100, height: 100 };
+  const stage = {
+    classList: { contains: () => false }, getBoundingClientRect: () => stageRect,
+    querySelector: (selector: string) => selector === ".kg-graph" ? { getBoundingClientRect: () => stageRect } : null,
+    querySelectorAll: (selector: string) => selector === ".kg-graph .kg-node, .kg-graph .kg-flow-node" ? nodes : [],
+  };
+  const document = { querySelector: (selector: string) => selector === ".kg-stage" ? stage : null, querySelectorAll: () => [] };
+  const run = new Function("document", `return ${measure}`) as (document: object) => { visible: number; visibleFlow: number };
+  expect(run(document)).toMatchObject({ visible: 2, visibleFlow: 0 });
+  nodes.push(node(5, "active"));
+  expect(run(document)).toMatchObject({ visible: 3, visibleFlow: 1 });
+});
+
 // Exercise the existing imperative pane/router code without booting integrations or a browser.
 async function shell(width: number) {
   const paneCode = source.slice(source.indexOf("let rightTab: RightTab"), source.indexOf("// Agents view —"));
