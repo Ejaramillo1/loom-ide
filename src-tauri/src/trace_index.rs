@@ -562,6 +562,11 @@ fn installed_archive_dir(app_data: &Path) -> Result<Option<PathBuf>, String> {
     }
 }
 
+/// The active saved archive's `traces.jsonl`, if one is installed.
+pub(crate) fn installed_traces_path(app_data: &Path) -> Result<Option<PathBuf>, String> {
+    installed_path(app_data)
+}
+
 fn installed_path(app_data: &Path) -> Result<Option<PathBuf>, String> {
     Ok(installed_archive_dir(app_data)?.map(|dir| dir.join("traces.jsonl")))
 }
@@ -835,14 +840,36 @@ pub async fn persist_imported_trace_archive(
             source.display()
         ));
     }
-    tauri::async_runtime::spawn_blocking(move || persist_archive(&source, &data))
-        .await
-        .map_err(|e| e.to_string())?
+    tauri::async_runtime::spawn_blocking(move || {
+        let saved = persist_archive(&source, &data)?;
+        if crate::trace_db::sidecar_binary().is_none() {
+            return Ok(saved);
+        }
+        // The saved archive stays the source; the database is loaded from it.
+        let Some(installed) = installed_path(&data)? else {
+            return Ok(saved);
+        };
+        Ok(match crate::trace_db::import_archive(&data, &installed) {
+            Ok(r) => format!(
+                "{saved} Trace database: {} ({} spans, {} traces).",
+                r["status"].as_str().unwrap_or("imported"),
+                r["spans"].as_i64().or(r["ledger"]["spans"].as_i64()).unwrap_or(0),
+                r["traces"].as_i64().or(r["ledger"]["traces"].as_i64()).unwrap_or(0)
+            ),
+            Err(e) => format!("{saved} Trace database import failed ({e}); the archive is still read directly. Retry with trace_db_import."),
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 pub(crate) fn archived_trace(app_data: &Path, trace_id: &str) -> Result<crate::Trace, String> {
     let path = installed_path(app_data)?
         .ok_or("TRACE_ARCHIVE_NOT_INSTALLED: No complete saved trace archive is installed.")?;
+    // Once this archive is migrated, the trace database is authoritative.
+    if let Some(trace) = crate::trace_db::migrated_trace(app_data, &path, trace_id)? {
+        return Ok(trace);
+    }
     let index = load_index_path(path.clone())?;
     if index.invalid_archive_lines != 0 {
         return Err("TRACE_ARCHIVE_INVALID: Archive contains invalid records.".into());

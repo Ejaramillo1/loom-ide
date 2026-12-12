@@ -28,6 +28,7 @@ mod hawk;
 mod knowledge;
 #[path = "../../shared/navigation.rs"]
 mod navigation;
+mod trace_db;
 mod trace_index;
 mod trajectory_reader;
 use experiment::{Experiment, ExperimentStore};
@@ -2819,6 +2820,10 @@ pub fn run() {
             trajectory_reader::trajectory_read,
             trace_index::list_imported_traces,
             trace_index::persist_imported_trace_archive,
+            trace_db::trace_db_status,
+            trace_db::trace_db_import,
+            trace_db::trace_db_verify,
+            trace_db::trace_db_stats,
             trace_index::imported_trace_overview,
             trace_index::imported_trace_project,
             loom_http::mcp_servers_list,
