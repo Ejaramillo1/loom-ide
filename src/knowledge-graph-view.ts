@@ -8,7 +8,7 @@ import { classifySpanError, inspectSpan, type SpanTab } from "./execution-graph"
 import { renderInspectorTabs } from "./execution-graph-view";
 import { svgNode } from "./knowledge";
 import { buildGraphModel, COL_GAP, filterModel, layoutModel, lineageStates, neighbourhood, NODE_H, NODE_W, PAD, ROW_GAP, scopeKey, type GraphKind, type GraphModel, type GraphNode, type GraphScope, type LineageState, type Placed } from "./knowledge-graph-model";
-import { exactIndexedTrace, experimentReference, formatRecordedDuration, formatTraceNodeDuration, formatTraceStart, formatTraceSumDuration, liveTraceSessionId, lookupIndexedTrace, normalizeTraceSource, recordedTraceDurationUs, recordedTraceScope, TRACE_SOURCE_KEY } from "./trace-browser";
+import { exactIndexedTrace, experimentReference, formatRecordedDuration, formatTraceNodeDuration, formatTraceStart, formatTraceSumDuration, liveTraceRootOnly, liveTraceSessionId, lookupIndexedTrace, normalizeTraceSource, recordedTraceDurationUs, recordedTraceScope, TRACE_SOURCE_KEY } from "./trace-browser";
 import { conversationTurns, historyExtras, toolCallFacts, toolResultView, turnCostLabel } from "./session-conversation";
 import { buildFlow, discloseFlow, disconnectedRootIds, FLOW_COL, FLOW_LEVEL_LABEL, FLOW_ROW, FLOW_TYPE_LABEL, flowRelated, flowRootSpan, hiddenBy, recordedParent, revealFlowPath, spanCategorySource, type Flow, type FlowDisclosure, type FlowEdge, type FlowEnding, type FlowLevel, type FlowNode, type FlowType } from "./trace-flow";
 import { semanticInspector } from "./span-inspector-view";
@@ -1503,6 +1503,9 @@ export function createKnowledgeGraph(deps: KnowledgeGraphDeps) {
       if (root) fact("Started", formatTraceStart(root.start_time_us));
       fact("Span time sum", formatTraceSumDuration(recordedTraceDurationUs(data)));
       fact("Spans", (flow?.spans ?? 0).toLocaleString());
+      if (liveTraceRootOnly(data, source)) {
+        fact("Trace completeness", "Incomplete — only the root span was returned; no child spans were recorded for this execution.");
+      }
       if (flow?.duplicates.length) {
         const shown = flow.duplicates.slice(0, 3).join(", ");
         fact("Duplicate span records", `${flow.duplicates.length} ignored, first occurrence shown${shown ? `: ${shown}` : ""}${flow.duplicates.length > 3 ? ` (+${flow.duplicates.length - 3} more)` : ""}`);
@@ -1512,7 +1515,7 @@ export function createKnowledgeGraph(deps: KnowledgeGraphDeps) {
       fact("Active stops", (flow?.nodes.length ?? 0).toLocaleString());
       if (flow?.errors) fact("Failed spans", String(flow.errors));
       fact("Experiment reference", experimentReference(trace!.info));
-      fact("Read from", source || "connected Loom");
+      fact("Read from", data.read_from || source || "connected Loom");
       side.append(facts, el("p", "Loom sums each span's whole milliseconds, including nested or overlapping spans; this is not elapsed time.", "kg-hint"), el("p", "Muted stops show recorded context. Select an active stop to inspect it and activate its immediate connections.", "kg-hint"));
       actions.append(close); side.append(actions);
       return side;

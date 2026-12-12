@@ -123,6 +123,7 @@ import {
   deleteSession,
   resumeSession,
   getTrace,
+  captureLiveTrace,
   switchModel,
   listLoomBoards,
   createLoomBoard,
@@ -167,7 +168,7 @@ import type { Trace } from "./api";
 import { classifySpanError, focusGraph, inspectSpan, projectSpans, type SpanTab } from "./execution-graph";
 import { createExecutionGraph, renderInspectorTabs } from "./execution-graph-view";
 import { installTrajectoryView } from "./trajectory-view";
-import { installTraceBrowser } from "./trace-browser";
+import { installTraceBrowser, liveTraceRootOnly } from "./trace-browser";
 import { createKnowledgeGraph } from "./knowledge-graph-view";
 import { sessionCostTotal, sessionLabel } from "./session-conversation";
 import { installLocalProjects } from "./local-projects";
@@ -5479,8 +5480,15 @@ async function mountTraceExplorer(body: HTMLElement, traceId: string, source: st
     ["Session", trace.session_id || "(none)"],
     ["Span time sum", typeof trace.total_duration_ms === "number" ? `${trace.total_duration_ms} ms` : "not recorded"],
     ["Spans", String(trace.spans?.length ?? 0)],
-    ["Read from", source ? `${source} (trace source)` : "Connected Loom"],
+    ["Read from", trace.read_from || (source ? `${source} (trace source)` : "Connected Loom")],
   ];
+  // A live trace that arrived with only its root span is an incomplete
+  // record, not a complete execution: name it here so it is never read as
+  // a full execution. A stored live capture keeps showing it until a
+  // re-capture stores more spans.
+  if (liveTraceRootOnly(trace, source)) {
+    rows.push(["Trace completeness", "Incomplete — only the root span was returned; no child spans were recorded for this execution."]);
+  }
   for (const [label, value] of rows) {
     const dt = document.createElement("dt");
     dt.textContent = label;
@@ -6825,6 +6833,14 @@ function finishStream(
   renderChatControls();
   renderStatusPill();
 
+  // Keep the turn's trace beyond Loom's in-memory store (best-effort),
+  // the streamed counterpart of the unary path's captureLiveTrace call.
+  // The completion event already named the trace, so store it on every
+  // settled path — including a failed turn, whose trace is still a real
+  // recorded execution worth keeping. A trace ID present is the server's
+  // own statement that a trace exists; no ID means it recorded none.
+  if (st.traceId) void captureLiveTrace(st.traceId).catch(() => undefined);
+
   if (kind === "cancelled") {
     const note = document.createElement("p");
     note.className = "chat-stopped";
@@ -7055,6 +7071,8 @@ async function sendChatUnary(
       costSource: typeof reply.cost_usd === "number" ? "unary weave response" : undefined,
       traceId: reply.trace_id ?? null,
     });
+    // Keep the turn's trace beyond Loom's in-memory store (best-effort).
+    if (reply.trace_id) void captureLiveTrace(reply.trace_id).catch(() => undefined);
     // Refresh agent activity: the answering agent's counters just changed.
     await refreshAgents();
     // Adopt the session the server reports (it may have auto-created one)

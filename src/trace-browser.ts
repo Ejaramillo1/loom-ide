@@ -14,6 +14,7 @@ import {
   type Session,
   type Trace,
   type TraceFacet,
+  type TraceSpan,
 } from "./api";
 
 export const TRACE_SOURCE_KEY = "loom.traceSource";
@@ -102,6 +103,39 @@ export function describeIndexError(message: string): { text: string; state: stri
 export function liveTraceSessionId(trace: Pick<Trace, "session_id"> | null | undefined): string | null {
   const id = trace?.session_id?.trim();
   return id ? id : null;
+}
+
+/**
+ * Whether a live trace arrived with only its root span recorded. The backend
+ * stores spans only when they complete, and the Weave/StreamWeave root span
+ * completes when the handler returns — after its children complete — so a
+ * live execution whose record holds only the root is an incomplete record:
+ * the children were never recorded (never started, dropped, or recorded
+ * under another trace ID; ChatGPT Desktop is investigating the backend
+ * side). A single root with no children is still a valid hierarchy (Step
+ * 4.1) — this fact names what the record holds, it does not add spans, guess
+ * children, or re-parent anything. A stored live capture keeps showing it
+ * until a re-capture stores more spans, so a capture never masquerades as
+ * complete. Imported traces are historical records, not backend returns,
+ * and are never flagged. `source` is the trace source the trace was opened
+ * with ("archive" for imported, an address or "" for the connected Loom);
+ * `read_from`, when present, is authoritative and wins over it.
+ */
+export function liveTraceRootOnly(
+  trace: Pick<Trace, "spans" | "root_span" | "read_from"> | null | undefined,
+  source?: string | null,
+): boolean {
+  if (!trace) return false;
+  const byId = new Map<string, TraceSpan>();
+  for (const s of trace.spans ?? []) if (s && !byId.has(s.id)) byId.set(s.id, s);
+  if (trace.root_span && !byId.has(trace.root_span.id)) byId.set(trace.root_span.id, trace.root_span);
+  if (byId.size !== 1) return false;
+  const [only] = [...byId.values()];
+  if (!only || only.parent_id) return false;
+  const from = trace.read_from ?? "";
+  if (/saved archive|\(JSONL\)/.test(from)) return false;
+  if (from) return true;
+  return source !== "archive";
 }
 
 export function recordedTraceScope(t: Pick<ImportedTrace, "project" | "agent" | "session"> | null | undefined) {

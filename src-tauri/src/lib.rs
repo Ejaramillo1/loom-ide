@@ -28,6 +28,7 @@ mod hawk;
 mod knowledge;
 #[path = "../../shared/navigation.rs"]
 mod navigation;
+mod trace_db;
 mod trace_index;
 mod trajectory_reader;
 use experiment::{Experiment, ExperimentStore};
@@ -1344,6 +1345,11 @@ pub struct Trace {
     /// Trace.total_cost (CostInfo); None when Loom sent none.
     #[serde(default, alias = "totalCost")]
     pub total_cost: Option<HistoryCost>,
+    /// Where this copy was read from, for the inspector: the connected Loom,
+    /// the trace database (and which source in it), or the JSONL archive.
+    /// Set by the Desktop, never by Loom.
+    #[serde(default, skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub read_from: Option<String>,
 }
 
 /// A trace span. End time and duration are None when not recorded (an
@@ -2188,18 +2194,38 @@ async fn get_trace(
         Some(raw) => trace_index::trace_source_addr(raw)?,
         None => loom_addr(),
     };
-    let value = tauri::async_runtime::spawn_blocking(move || {
-        loom_request_at(
+    let data = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    tauri::async_runtime::spawn_blocking(move || {
+        match loom_request_at(
             &addr,
             "GET",
             &format!("/v1/traces/{}", percent_encode(&trace_id)),
             None,
             &[],
-        )
+        ) {
+            Ok(value) => {
+                let mut trace: Trace = serde_json::from_value(value.clone())
+                    .map_err(|e| format!("Unexpected trace response: {e}"))?;
+                trace.read_from = Some(format!("connected Loom ({addr})"));
+                // Keep a copy that survives Loom restarts and its in-memory
+                // trace limit. Best-effort and off this request's path.
+                trace_db::capture_live_in_background(data, addr, value);
+                Ok(trace)
+            }
+            // Loom cannot serve it (offline, or no longer holds it): a copy
+            // this installation captured earlier answers instead. Refusals
+            // (401/403) are returned as they are.
+            Err(e) if trace_db::live_fallback_allowed(&e) => {
+                match trace_db::live_trace(&data, &addr, &trace_id) {
+                    Ok(Some(trace)) => Ok(trace),
+                    _ => Err(e),
+                }
+            }
+            Err(e) => Err(e),
+        }
     })
     .await
-    .map_err(|e| e.to_string())??;
-    serde_json::from_value(value).map_err(|e| format!("Unexpected trace response: {e}"))
+    .map_err(|e| e.to_string())?
 }
 
 /// Get details of a single agent (GET /v1/agents/{agent_id}).
@@ -2748,6 +2774,9 @@ pub fn run() {
             let exp_store = ExperimentStore::load(exp_path)?;
             let int_path = intents_file_path(app.handle());
             let int_store = IntentStore::load(int_path)?;
+            // Start the trace database early; the first launch of a newly
+            // installed sidecar can be slow while Windows scans it.
+            trace_db::prewarm(app.handle().path().app_data_dir()?);
             let project_path = app.handle().path().app_data_dir()?.join("loom-ide/projects.json");
             let project_store = project::ProjectStore::load(project_path)?;
             let workspace_settings = workspace_settings_path(app.handle())?;
@@ -2819,6 +2848,11 @@ pub fn run() {
             trajectory_reader::trajectory_read,
             trace_index::list_imported_traces,
             trace_index::persist_imported_trace_archive,
+            trace_db::trace_db_status,
+            trace_db::trace_db_import,
+            trace_db::trace_db_verify,
+            trace_db::trace_db_stats,
+            trace_db::capture_live_trace,
             trace_index::imported_trace_overview,
             trace_index::imported_trace_project,
             loom_http::mcp_servers_list,
