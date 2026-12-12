@@ -52,7 +52,7 @@ fn get(path: &str) -> Result<Value, String> {
         "TRAJECTORY_OFFLINE: Trajectory gateway is unavailable (not reachable). \
          Is Loom running?"
             .to_string()
-    });
+    })?;
     stream
         .set_read_timeout(Some(Duration::from_secs(15)))
         .map_err(|e| e.to_string())?;
