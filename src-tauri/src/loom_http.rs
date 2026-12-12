@@ -1278,4 +1278,181 @@ mod tests {
         assert!(!lineage_unsupported("Loom returned HTTP 500: boom"));
         assert!(!lineage_unsupported("Connection refused"));
     }
+
+    // --- Agent-create + session wire contract (loopback stub) ---
+    //
+    // These commands resolve LOOM_ADDR at call time, so the only safe seam
+    // in a multithreaded test process is a child process with its own
+    // environment (same pattern as execution_admission_tests.rs). The parent
+    // serves a disposable loopback peer and asserts the exact method, path,
+    // and body each command sends; the child drives the commands. The
+    // assertions pin method/path/body only — no Authorization header is
+    // asserted here (bearer injection is separate pending work).
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    use std::time::Duration;
+
+    #[test]
+    fn agent_and_session_commands_reject_blank_inputs() {
+        tauri::async_runtime::block_on(async {
+            assert!(agent_create(json!("not-an-object")).await.is_err());
+            assert!(agent_create(json!({})).await.is_err());
+            assert!(agent_start("  ".into()).await.is_err());
+            assert!(agent_delete("".into()).await.is_err());
+            assert!(session_delete("".into()).await.is_err());
+            let empty = session_lineage_lookup(vec![]).await.unwrap();
+            assert!(empty.supported && empty.records.is_empty());
+        });
+    }
+
+    #[test]
+    fn agent_create_and_session_commands_hit_the_stub() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = stop.clone();
+        let peer = std::thread::spawn(move || {
+            let mut requests: Vec<(String, String)> = Vec::new();
+            while !stopped.load(Ordering::SeqCst) {
+                let (mut stream, _) = match listener.accept() {
+                    Ok(s) => s,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                        continue;
+                    }
+                    Err(_) => continue,
+                };
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut first = String::new();
+                if reader.read_line(&mut first).is_err() {
+                    continue;
+                }
+                let mut length = 0usize;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).is_err() {
+                        break;
+                    }
+                    if line.trim().is_empty() {
+                        break;
+                    }
+                    if let Some((key, value)) = line.split_once(':') {
+                        if key.eq_ignore_ascii_case("content-length") {
+                            length = value.trim().parse().unwrap_or(0);
+                        }
+                    }
+                }
+                let mut body = vec![0; length];
+                if length > 0 && reader.read_exact(&mut body).is_err() {
+                    continue;
+                }
+                let mut parts = first.split_whitespace();
+                let method = parts.next().unwrap_or("").to_string();
+                let path = parts.next().unwrap_or("").to_string();
+                let (status, payload) = match (method.as_str(), path.as_str()) {
+                    ("POST", "/v1/agents") => ("200 OK", r#"{"agentId":"ag-1"}"#),
+                    ("POST", "/v1/agents/ag-1:start") => ("200 OK", r#"{"agentId":"ag-1"}"#),
+                    ("DELETE", "/v1/agents/a%20b") => ("200 OK", r#"{"message":"Deleted."}"#),
+                    ("DELETE", "/v1/sessions/sess-1") => {
+                        ("200 OK", r#"{"message":"Session deleted."}"#)
+                    }
+                    ("POST", "/v1/sessions:lookupLineage") => (
+                        "200 OK",
+                        r#"{"sessions":[{"sessionId":"s1","status":"STATUS_PARENT_RECORDED","parentSessionId":"p1"}]}"#,
+                    ),
+                    _ => ("404 Not Found", r#"{"message":"Not Found"}"#),
+                };
+                requests.push((
+                    first.trim().to_string(),
+                    String::from_utf8_lossy(&body).into_owned(),
+                ));
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                    payload.len()
+                );
+            }
+            requests
+        });
+        // A child process scopes LOOM_ADDR without mutating a multithreaded test process's environment.
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "loom_http::tests::agent_create_and_session_child",
+                "--nocapture",
+            ])
+            .env("LOOM_HTTP_STUB_CHILD", "1")
+            .env("LOOM_ADDR", addr.to_string())
+            .output()
+            .unwrap();
+        stop.store(true, Ordering::SeqCst);
+        let requests = peer.join().unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let lines: Vec<&str> = requests.iter().map(|(l, _)| l.as_str()).collect();
+        assert_eq!(
+            lines,
+            [
+                "POST /v1/agents HTTP/1.1",
+                "POST /v1/agents/ag-1:start HTTP/1.1",
+                "DELETE /v1/agents/a%20b HTTP/1.1",
+                "DELETE /v1/sessions/sess-1 HTTP/1.1",
+                "POST /v1/sessions:lookupLineage HTTP/1.1",
+            ],
+            "unexpected requests: {requests:?}"
+        );
+        // agent_create posts the nested CreateAgentRequest wrapper, never a bare config.
+        let created: Value = serde_json::from_str(&requests[0].1).unwrap();
+        assert_eq!(created["config"]["name"], "fixture-agent");
+        assert!(
+            created.get("name").is_none(),
+            "bare config must not be posted: {created}"
+        );
+        assert_eq!(requests[1].1, "{}");
+        assert_eq!(requests[2].1, "");
+        assert_eq!(requests[3].1, "");
+        let lineage: Value = serde_json::from_str(&requests[4].1).unwrap();
+        assert_eq!(lineage["sessionIds"], json!(["s1"]));
+    }
+
+    #[test]
+    fn agent_create_and_session_child() {
+        if std::env::var("LOOM_HTTP_STUB_CHILD").as_deref() != Ok("1") {
+            return;
+        }
+        tauri::async_runtime::block_on(async {
+            let created = agent_create(json!({"name": "fixture-agent", "model": "test"}))
+                .await
+                .unwrap();
+            assert_eq!(created["agentId"], "ag-1");
+            agent_start("ag-1".into()).await.unwrap();
+            assert_eq!(
+                agent_delete("a b".into()).await.unwrap()["message"],
+                json!("Deleted.")
+            );
+            assert_eq!(
+                session_delete("sess-1".into()).await.unwrap(),
+                "Session deleted."
+            );
+            let lookup = session_lineage_lookup(vec!["s1".to_string()])
+                .await
+                .unwrap();
+            assert!(lookup.supported);
+            assert_eq!(lookup.records.len(), 1);
+            assert_eq!(lookup.records[0].status, LineageStatus::ParentRecorded);
+            assert_eq!(lookup.records[0].parent_session_id.as_deref(), Some("p1"));
+        });
+    }
 }

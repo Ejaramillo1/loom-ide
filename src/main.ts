@@ -276,6 +276,11 @@ let currentNote: NoteKind | null = null;
 let artifactTab: "artifacts" | "documents" = "artifacts";
 let loomReachable = false;
 let loomVerified = false;
+/** True when the last status probe or refused request showed the server is
+    up but rejected the credential (HTTP 401): auth, not downtime. Set only
+    from a probe/refusal detail that names the auth failure; cleared by any
+    reachable probe or any plain connection failure. */
+let loomAuthRefused = false;
 /** True between a dropped connection and the next successful probe — the
     visible "reconnecting" state (Phase 3 acceptance: killing the server
     mid-session must never show a frozen UI or a stale "connected"). */
@@ -536,11 +541,29 @@ function isLoomConnectionError(err: unknown): boolean {
   return /Loom is unavailable|Failed to fetch|NetworkError|ECONNREFUSED/i.test(msg);
 }
 
-function setLoomReachable(reachable: boolean) {
+/** A 401/403, or the server's own auth-required wording, in an error
+    string. The stream reader drops the HTTP status when the server sends
+    a JSON `message` (e.g. "verified authentication required"), so the
+    wording has to match too — see the loom_stream follow-up. */
+function isLoomAuthError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  return /HTTP 40[13]|authentication required|unauthenticated|unauthorized/i.test(msg);
+}
+
+/** First clause for "Loom is down" copy: an auth refusal is not downtime,
+    so the empty states name it instead of saying the server is offline. */
+function loomDownClause(): string {
+  return loomAuthRefused ? "Loom is not authorized" : "The Loom server is offline";
+}
+
+function setLoomReachable(reachable: boolean, detail?: string) {
   const changed = loomStatusKnown && loomReachable !== reachable;
   const firstProbe = !loomStatusKnown;
   loomReachable = reachable;
   loomStatusKnown = true;
+  // Only a detail that names the auth failure sets the flag: a bare
+  // setLoomReachable(false) is a connection failure, not a refusal.
+  loomAuthRefused = !reachable && detail !== undefined && isLoomAuthError(detail);
   if (reachable) {
     loomReconnecting = false;
   } else if (loomStatusKnown && !reachable) {
@@ -2023,7 +2046,7 @@ function buildWorkflowsSection(): HTMLElement {
     return section;
   }
   if (!loomReachable) {
-    section.append(emptyP("The Loom server is offline. Workflows are not available."));
+    section.append(emptyP(`${loomDownClause()}. Workflows are not available.`));
     return section;
   }
   if (workflows.length === 0) {
@@ -2312,6 +2335,11 @@ function finishWorkflowRun(
       renderWorkDetail();
       setSphereState("error");
       if (isLoomConnectionError(new Error(error))) setLoomReachable(false);
+      // Inline auth test (not isLoomAuthError): finishWorkflowRun is
+      // sliced out and run standalone in stream-consumers.test.ts, where
+      // only isLoomConnectionError is whitelisted — keep the literal in
+      // sync with isLoomAuthError above.
+      if (/HTTP 40[13]|authentication required|unauthenticated|unauthorized/i.test(error)) setLoomReachable(false, error);
     }
   })();
 }
@@ -2402,10 +2430,15 @@ async function runWorkflowUnary(name: string, token: number, owner: ExecutionOwn
     await refreshExecutionsList();
     runningWorkflow = null;
     cancelWorkflow = false;
-    workflowError = `Workflow “${name}” failed: ${err instanceof Error ? err.message : String(err)}`;
+    const errMsg = err instanceof Error ? err.message : String(err);
+    workflowError = `Workflow “${name}” failed: ${errMsg}`;
     renderWorkDetail();
     setSphereState("error");
     if (isLoomConnectionError(err)) setLoomReachable(false);
+    // Inline auth test (not isLoomAuthError): runWorkflowUnary is sliced
+    // out and run standalone in execution-ownership.test.ts — keep the
+    // literal in sync with isLoomAuthError above.
+    if (/HTTP 40[13]|authentication required|unauthenticated|unauthorized/i.test(errMsg)) setLoomReachable(false, errMsg);
   }
 }
 
@@ -3204,7 +3237,7 @@ function buildArtifactsSection(item: WorkItem): HTMLElement {  const section = d
     return section;
   }
   if (!loomReachable) {
-    section.append(emptyP("The Loom server is offline. Artifacts are not available."));
+    section.append(emptyP(`${loomDownClause()}. Artifacts are not available.`));
     return section;
   }
 
@@ -3544,7 +3577,7 @@ async function openToolPermissionDialog() {
       select.append(option);
     }
     if (tools.some((t) => t.name === previous)) select.value = previous;
-    note.textContent = tools.length ? "" : loomReachable ? "Loom listed no tools." : "The Loom server is offline — tools can't be listed.";
+    note.textContent = tools.length ? "" : loomReachable ? "Loom listed no tools." : `${loomDownClause()} — tools can't be listed.`;
   };
   fill();
   dialog.showModal();
@@ -4456,7 +4489,7 @@ function renderAgents() {
       ? "Checking the Loom server…"
       : loomReachable
         ? "No agents registered yet. Send a message and the answering agent appears here."
-        : "The Loom server is offline. No agents are visible.";
+        : `${loomDownClause()}. No agents are visible.`;
     empty.append(text);
     list.append(empty);
     return;
@@ -5955,9 +5988,11 @@ function renderArtifacts() {
     const empty = document.createElement("div");
     empty.className = "flat-row empty-row";
     const title = document.createElement("strong");
-    title.textContent = "Loom offline";
+    title.textContent = loomAuthRefused ? "Loom not authorized" : "Loom offline";
     const text = document.createElement("p");
-    text.textContent = "The Loom server is not reachable, so no artifacts are visible.";
+    text.textContent = loomAuthRefused
+      ? "Loom refused the connection, so no artifacts are visible. Set LOOM_SERVER_TOKEN and restart the IDE."
+      : "The Loom server is not reachable, so no artifacts are visible.";
     empty.append(title, text);
     list.append(empty);
     return;
@@ -6795,10 +6830,20 @@ function finishStream(
       window.setTimeout(() => {
         void getLoomStatus().then((s) => {
           loomReconnecting = false;
-          setLoomReachable(s.online);
+          setLoomReachable(s.online, s.detail);
         });
       }, 3000);
     }
+    // A 401 is not a disconnection either (issue 014's sibling): the server
+    // is up but refused the credential. Name it, flip the pill to
+    // "not authorized", and do not schedule a reconnect re-probe — a
+    // restart is required, so re-probing would only re-confirm the 401.
+    // Inline auth test (not isLoomAuthError): this handler is sliced out
+    // and run standalone in chat-lifecycle.test.ts, where only
+    // isLoomConnectionError is whitelisted — keep the literal in sync with
+    // isLoomAuthError above.
+    const authFailure = error !== undefined && /HTTP 40[13]|authentication required|unauthenticated|unauthorized/i.test(error);
+    if (authFailure) setLoomReachable(false, error);
     const note = document.createElement("p");
     note.className = "chat-stopped error";
     // A validation rejection is not a disconnection (issue 014): the
@@ -6806,7 +6851,9 @@ function finishStream(
     const wasDisconnected = error !== undefined && isLoomConnectionError(new Error(error));
     note.textContent = wasDisconnected
       ? `Loom stopped answering: ${error}.`
-      : `Loom rejected the turn: ${error ?? "unknown error"}.`;
+      : authFailure
+        ? `Loom is not authorized: ${error}. Set LOOM_SERVER_TOKEN and restart the IDE, then send your message again.`
+        : `Loom rejected the turn: ${error ?? "unknown error"}.`;
     st.msg.append(note);
     if (st.text.trim()) {
       // A partial reply is real content: keep it for the conversation,
@@ -6830,7 +6877,9 @@ function finishStream(
     addChatError(
       wasDisconnected
         ? `Could not reach Loom: ${error ?? "unknown error"}. Start the Loom service and send your message again.`
-        : `Loom rejected the message: ${error ?? "unknown error"}.`,
+        : authFailure
+          ? `Loom is not authorized: ${error ?? "unknown error"}. Set LOOM_SERVER_TOKEN and restart the IDE, then send your message again.`
+          : `Loom rejected the message: ${error ?? "unknown error"}.`,
     );
     recordRunSettle(st.runId, {
       status: "failed",
@@ -7005,13 +7054,20 @@ async function sendChatUnary(
       localStorage.setItem(CHAT_DRAFT_KEY, clean);
     }
     const connectionFailure = isLoomConnectionError(err);
-    if (connectionFailure) setLoomReachable(false);
     const detail = err instanceof Error ? err.message : String(err);
+    // Inline auth test (not isLoomAuthError): this function is sliced out
+    // and run standalone in chat-lifecycle.test.ts — keep the literal in
+    // sync with isLoomAuthError above.
+    const authFailure = /HTTP 40[13]|authentication required|unauthenticated|unauthorized/i.test(detail);
+    if (connectionFailure) setLoomReachable(false);
+    if (authFailure) setLoomReachable(false, detail);
     if (connectionFailure) {
       const guidance = /looms serve|Start the Loom/i.test(detail)
         ? ""
         : " Start the Loom service and send your message again.";
       addChatError(`Could not reach Loom: ${detail}.${guidance}`);
+    } else if (authFailure) {
+      addChatError(`Loom is not authorized: ${detail}. Set LOOM_SERVER_TOKEN and restart the IDE, then send your message again.`);
     } else {
       // A validation rejection is not a disconnection (issue 014).
       addChatError(`Loom rejected the message: ${detail}.`);
@@ -7199,7 +7255,7 @@ function renderSessionBar() {
     sessions.length === 0
       ? loomReachable
         ? "No sessions yet"
-        : "The Loom server is offline. Sessions are unavailable"
+        : `${loomDownClause()}. Sessions are unavailable`
       : sessions.length === SESSIONS_LIMIT
         ? "Showing 500 sessions — there may be more"
         : "Conversation session";
@@ -7234,7 +7290,7 @@ function renderAgentBar() {
     agents.length === 0
       ? loomReachable
         ? "No agents registered"
-        : "The Loom server is offline — agents are unavailable"
+        : `${loomDownClause()} — agents are unavailable`
       : "Agent";
 }
 
@@ -8287,7 +8343,7 @@ function buildArmRow(exp: Experiment, arm: ExperimentArm): HTMLElement {
   run.disabled = !loomReachable || arm.status === "running";
   run.title = loomReachable
     ? "Runs this arm as a real Loom request in the current session."
-    : "The Loom server is offline — an arm run needs it.";
+    : `${loomDownClause()} — an arm run needs it.`;
   run.addEventListener("click", () => runExperimentArm(exp, arm));
   actions.append(run);
   if (arm.status === "running") {
@@ -8505,7 +8561,7 @@ async function clearExperimentDecisionHandler(expId: string) {
 /** Run one arm as a real Loom request in the current session. */
 async function runExperimentArm(exp: Experiment, arm: ExperimentArm) {
   if (!loomReachable) {
-    addChatError("The Loom server is offline — an arm run needs it.");
+    addChatError(`${loomDownClause()} — an arm run needs it.`);
     return;
   }
   // Capture the work at send time: the reply (and the session link) belong
@@ -8824,6 +8880,13 @@ function renderStatusPill() {
     pill.classList.remove("live");
     pill.title =
       "The Loom server answers on localhost:5006, but no Loom-level response has been verified yet.";
+  } else if (loomAuthRefused) {
+    // The probe answered 401: the server is up but refused the credential,
+    // so the pill must not say "offline" or "start the server".
+    text.textContent = "Loom not authorized";
+    pill.classList.remove("live");
+    pill.title =
+      "Loom refused the connection (HTTP 401). The server requires auth: set LOOM_SERVER_TOKEN and restart the IDE.";
   } else {
     text.textContent = "Loom offline";
     pill.classList.remove("live");
@@ -9348,7 +9411,7 @@ async function init() {
   // not flash "offline" while the server is actually up.
   try {
     const status = await getLoomStatus();
-    setLoomReachable(status.online);
+    setLoomReachable(status.online, status.detail);
   } catch {
     setLoomReachable(false);
   }
@@ -9508,7 +9571,7 @@ async function init() {
 
   // The header pill is also the re-check control: click to probe again.
   $("#loom-status").addEventListener("click", () => {
-    void getLoomStatus().then((s) => setLoomReachable(s.online));
+    void getLoomStatus().then((s) => setLoomReachable(s.online, s.detail));
   });
   $("#session-delete").addEventListener("click", () => { void deleteSelectedSession(); });
   $("#session-resume").addEventListener("click", () => { void resumeSelectedSession(); });
@@ -9533,7 +9596,7 @@ async function init() {
   // re-check after a stream error stays for its faster first response.
   window.setInterval(() => {
     if (document.hidden || !loomStatusKnown || loomReachable) return;
-    void getLoomStatus().then((s) => setLoomReachable(s.online));
+    void getLoomStatus().then((s) => setLoomReachable(s.online, s.detail));
   }, 10000);
 
   // Provider A/B and workflow schedules.

@@ -1620,6 +1620,16 @@ async fn get_loom_status() -> LoomStatus {
                 ),
             }
         }
+        // A 401 is not "unavailable": the server is up but refused the
+        // request, so the sphere must say auth, not "start the server".
+        Ok(Ok((401, _))) => (
+            false,
+            "Loom refused the connection (HTTP 401). The server requires auth: set LOOM_SERVER_TOKEN and restart the IDE.".to_string(),
+        ),
+        // A set-but-invalid token is a configuration error, not downtime.
+        Ok(Err(e)) if e.contains("LOOM_SERVER_TOKEN") => {
+            (false, format!("Loom status check failed: {e}"))
+        }
         _ => (
             false,
             "Loom is unavailable. Start looms serve --http-port 5006.".to_string(),
@@ -1652,6 +1662,16 @@ fn parse_content_length(head: &str) -> Option<usize> {
 /// dribbles bytes cannot hold a worker forever and a runaway response
 /// cannot grow memory without bound. Timeouts surface as a plain
 /// "timed out" message instead of raw OS text.
+///
+/// Redirects are NEVER followed: this function issues exactly one request
+/// on one connection and returns whatever status the peer answered,
+/// including a 3xx, to the caller as-is — it never reads a `Location`
+/// header and never issues a second request. A bearer token therefore
+/// cannot leak to a redirect destination; see
+/// `gateway_tests::redirect_response_is_not_followed_and_token_never_leaves_origin`.
+/// The one retry in `loom_request_at` is not a redirect either: it re-issues
+/// the same GET to the same address, and only after a connection-level
+/// failure (refused/timed out) that produced no response at all.
 /// The Loom server address: `LOOM_ADDR` overrides the localhost default
 /// (§2.2.4 — configurable without recompiling).
 pub(crate) fn loom_addr() -> String {
@@ -1662,6 +1682,32 @@ pub(crate) fn loom_addr() -> String {
         .unwrap_or_else(|| "127.0.0.1:5006".to_string())
 }
 
+/// The bearer token sent on the main Loom connection when the server runs
+/// with required JWT auth. `LOOM_SERVER_TOKEN` is optional: when unset (or
+/// empty) the IDE sends no Authorization header, preserving the legacy
+/// auth-disabled / x-user-id behavior. A set-but-invalid token is a hard
+/// error so a silently skipped header can't masquerade as "auth not needed".
+/// Distinct from the feed credential (`LOOM_FEED_ACCESS_TOKEN`, feed_reader.rs)
+/// and the trajectory credential (`LOOM_TRAJECTORY_TOKEN`,
+/// trajectory_reader.rs): the three tokens are not unified.
+pub(crate) fn loom_server_token() -> Result<Option<String>, String> {
+    match std::env::var("LOOM_SERVER_TOKEN") {
+        Ok(v) => {
+            let token = v.trim().to_string();
+            if token.is_empty() {
+                return Ok(None);
+            }
+            // Printable ASCII only: a bearer token is a single opaque value and must
+            // not contain CR/LF (header injection) or non-ASCII bytes.
+            if !token.bytes().all(|b| b.is_ascii_graphic()) {
+                return Err("LOOM_SERVER_TOKEN must contain only printable ASCII".into());
+            }
+            Ok(Some(token))
+        }
+        Err(_) => Ok(None),
+    }
+}
+
 fn loom_http_raw(
     method: &str,
     path: &str,
@@ -1669,7 +1715,7 @@ fn loom_http_raw(
     read_timeout: Duration,
     extra_headers: &[(&str, &str)],
 ) -> Result<(u16, Vec<u8>), String> {
-    loom_http_raw_at(
+    loom_http_raw_at_authed(
         &loom_addr(),
         method,
         path,
@@ -1679,8 +1725,11 @@ fn loom_http_raw(
     )
 }
 
-/// `loom_http_raw` against an explicit `ip:port`. The feed reader uses it
-/// with a loopback-checked address so its token never leaves the machine.
+/// `loom_http_raw` against an explicit `ip:port`, with NO Loom server
+/// token. Hawk (a different service on 127.0.0.1:8080) and the feed reader
+/// (which carries its own feed credential, or probes the public spec
+/// unauthenticated) use this directly: the Loom server token must never be
+/// sent to either of them.
 pub(crate) fn loom_http_raw_at(
     addr: &str,
     method: &str,
@@ -1688,6 +1737,41 @@ pub(crate) fn loom_http_raw_at(
     body: Option<String>,
     read_timeout: Duration,
     extra_headers: &[(&str, &str)],
+) -> Result<(u16, Vec<u8>), String> {
+    loom_http_raw_at_inner(addr, method, path, body, read_timeout, extra_headers, None)
+}
+
+/// `loom_http_raw_at` for the Loom server itself: sends
+/// `Authorization: Bearer <token>` from `loom_server_token()` when set.
+/// A set-but-invalid token is a hard error, never a silently omitted header.
+fn loom_http_raw_at_authed(
+    addr: &str,
+    method: &str,
+    path: &str,
+    body: Option<String>,
+    read_timeout: Duration,
+    extra_headers: &[(&str, &str)],
+) -> Result<(u16, Vec<u8>), String> {
+    let token = loom_server_token()?;
+    loom_http_raw_at_inner(
+        addr,
+        method,
+        path,
+        body,
+        read_timeout,
+        extra_headers,
+        token.as_deref(),
+    )
+}
+
+fn loom_http_raw_at_inner(
+    addr: &str,
+    method: &str,
+    path: &str,
+    body: Option<String>,
+    read_timeout: Duration,
+    extra_headers: &[(&str, &str)],
+    server_token: Option<&str>,
 ) -> Result<(u16, Vec<u8>), String> {
     let addr = addr.to_string();
     let mut stream = TcpStream::connect_timeout(&addr.parse().unwrap(), Duration::from_secs(2))
@@ -1702,6 +1786,9 @@ pub(crate) fn loom_http_raw_at(
         .map_err(|e| e.to_string())?;
     let body = body.unwrap_or_default();
     let mut headers = String::from("Content-Type: application/json\r\n");
+    if let Some(token) = server_token {
+        headers.push_str(&format!("Authorization: Bearer {token}\r\n"));
+    }
     for (name, value) in extra_headers {
         headers.push_str(name);
         headers.push_str(": ");
@@ -1840,7 +1927,7 @@ fn loom_request_at(
     let read_timeout = Duration::from_secs(if body.is_some() { 180 } else { 4 });
     // One retry for transient connection failures on idempotent GETs only
     // (§2.2.5); a failed POST is never replayed — it may have executed.
-    let first = loom_http_raw_at(
+    let first = loom_http_raw_at_authed(
         addr,
         method,
         path,
@@ -1853,7 +1940,7 @@ fn loom_request_at(
             if method == "GET" && (e.contains("Connection refused") || e.contains("timed out")) =>
         {
             std::thread::sleep(Duration::from_millis(500));
-            loom_http_raw_at(addr, method, path, body, read_timeout, extra_headers)
+            loom_http_raw_at_authed(addr, method, path, body, read_timeout, extra_headers)
                 .map_err(|_| e)?
         }
         other => other?,
