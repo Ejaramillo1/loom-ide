@@ -240,13 +240,21 @@ impl Persist {
         match self {
             Persist::File => None,
             Persist::Pending => Some(Err(NOT_CONNECTED.into())),
-            Persist::Remote(m) => Some(m.lock().unwrap_or_else(|e| e.into_inner()).sync(items, id, cols)),
+            Persist::Remote(m) => Some(
+                m.lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .sync(items, id, cols),
+            ),
         }
     }
 }
 
 fn intent_cols(i: &Intent) -> Columns {
-    Columns { title: i.statement.clone(), status: i.status.clone(), ..Default::default() }
+    Columns {
+        title: i.statement.clone(),
+        status: i.status.clone(),
+        ..Default::default()
+    }
 }
 
 fn work_cols(w: &WorkItem) -> Columns {
@@ -350,7 +358,9 @@ impl IntentStore {
                         "active_intent_id",
                         &serde_json::Value::String(id.clone()),
                     )?,
-                    None => workspace_api::delete_ui(workspace_api::SCOPE_INTENTS, "active_intent_id")?,
+                    None => {
+                        workspace_api::delete_ui(workspace_api::SCOPE_INTENTS, "active_intent_id")?
+                    }
                 }
                 *synced = self.active_intent_id.clone();
             }
@@ -755,7 +765,11 @@ impl WorkStore {
                             ));
                         }
                     }
-                    let store = Self { path, items, persist: Persist::File };
+                    let store = Self {
+                        path,
+                        items,
+                        persist: Persist::File,
+                    };
                     if store.items.len() != before {
                         store.save()?;
                     }
@@ -785,7 +799,11 @@ impl WorkStore {
 
     /// A store that holds nothing until `connect` (see workspace_api).
     pub fn pending() -> Self {
-        Self { path: PathBuf::new(), items: Vec::new(), persist: Persist::Pending }
+        Self {
+            path: PathBuf::new(),
+            items: Vec::new(),
+            persist: Persist::Pending,
+        }
     }
 
     /// Load from the backend and write through to it from now on.

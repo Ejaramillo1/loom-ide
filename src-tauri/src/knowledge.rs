@@ -471,7 +471,12 @@ impl Vault {
         Self::assemble(root, notes, revision, Backing::Disk)
     }
 
-    fn assemble(root: PathBuf, mut notes: Vec<Note>, revision: String, backing: Backing) -> Result<Self, String> {
+    fn assemble(
+        root: PathBuf,
+        mut notes: Vec<Note>,
+        revision: String,
+        backing: Backing,
+    ) -> Result<Self, String> {
         let ledger = if revision.is_empty() {
             Ledger::default()
         } else {
@@ -971,8 +976,15 @@ impl Vault {
         let edges: Vec<_> = self.visible_edges().iter().enumerate().map(|(i,e)| serde_json::json!({"id":format!("e{i}"),"fromNode":e.from,"toNode":e.to,"label":e.kind})).collect();
         if let Backing::Remote(_) = &self.backing {
             use crate::workspace_api as api;
-            api::put_ui(api::SCOPE_KNOWLEDGE, CANVAS_KEY, &serde_json::json!({"nodes":nodes,"edges":edges}))?;
-            return Ok(format!("loom.db (UI state {}/{CANVAS_KEY})", api::SCOPE_KNOWLEDGE));
+            api::put_ui(
+                api::SCOPE_KNOWLEDGE,
+                CANVAS_KEY,
+                &serde_json::json!({"nodes":nodes,"edges":edges}),
+            )?;
+            return Ok(format!(
+                "loom.db (UI state {}/{CANVAS_KEY})",
+                api::SCOPE_KNOWLEDGE
+            ));
         }
         atomic(
             &self.root,
@@ -1161,8 +1173,11 @@ pub(crate) fn import_vault() -> Result<serde_json::Value, String> {
         api::import_markdown(api::VAULT_PROJECT, &files)?
     };
     if remote_ledger()?.0.is_empty() {
-        if let Some(raw) = read_optional(&root, LEDGER, 32 * NOTE_CAP)?.filter(|r| !r.trim().is_empty()) {
-            let ledger: Ledger = serde_json::from_str(&raw).map_err(|e| format!("Ledger unreadable: {e}"))?;
+        if let Some(raw) =
+            read_optional(&root, LEDGER, 32 * NOTE_CAP)?.filter(|r| !r.trim().is_empty())
+        {
+            let ledger: Ledger =
+                serde_json::from_str(&raw).map_err(|e| format!("Ledger unreadable: {e}"))?;
             let value = serde_json::to_value(&ledger).map_err(err)?;
             api::put_ui(api::SCOPE_KNOWLEDGE, LEDGER_KEY, &value)?;
         }
@@ -1207,11 +1222,19 @@ pub async fn knowledge_review(
     vault_task(move |v| v.review(&id, approved, &reason, &original, &revision, Actor::Human)).await
 }
 #[tauri::command]
-pub async fn knowledge_archive(id: String, original: String, revision: String) -> Result<(), String> {
+pub async fn knowledge_archive(
+    id: String,
+    original: String,
+    revision: String,
+) -> Result<(), String> {
     vault_task(move |v| v.archive(&id, &original, &revision, Actor::Human)).await
 }
 #[tauri::command]
-pub async fn knowledge_restore(id: String, original: String, revision: String) -> Result<(), String> {
+pub async fn knowledge_restore(
+    id: String,
+    original: String,
+    revision: String,
+) -> Result<(), String> {
     vault_task(move |v| v.restore(&id, &original, &revision, Actor::Human)).await
 }
 #[tauri::command]
@@ -1266,10 +1289,12 @@ pub async fn knowledge_canvas_layout_save(positions: Vec<CanvasPosition>) -> Res
         return Err(api::NOT_CONNECTED.into());
     }
     let value = serde_json::to_value(&positions).map_err(|e| e.to_string())?;
-    tauri::async_runtime::spawn_blocking(move || api::put_ui(api::SCOPE_KNOWLEDGE, "canvas-layout", &value))
-        .await
-        .map_err(|e| e.to_string())?
-        .map_err(|e| format!("Cannot save layout: {e}"))
+    tauri::async_runtime::spawn_blocking(move || {
+        api::put_ui(api::SCOPE_KNOWLEDGE, "canvas-layout", &value)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| format!("Cannot save layout: {e}"))
 }
 
 #[tauri::command]

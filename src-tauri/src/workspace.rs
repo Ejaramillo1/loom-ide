@@ -66,7 +66,11 @@ impl WorkspaceStore {
 
     /// A store with no folder until `connect`.
     pub fn pending() -> Self {
-        Self { settings_path: PathBuf::new(), root: PathBuf::new(), mode: Mode::Pending }
+        Self {
+            settings_path: PathBuf::new(),
+            root: PathBuf::new(),
+            mode: Mode::Pending,
+        }
     }
 
     /// Read the folder from the backend (else create and remember the

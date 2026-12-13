@@ -50,7 +50,11 @@ pub struct ExperimentStore {
 }
 
 fn experiment_cols(e: &Experiment) -> Columns {
-    Columns { title: e.title.clone(), status: e.status.clone(), ..Default::default() }
+    Columns {
+        title: e.title.clone(),
+        status: e.status.clone(),
+        ..Default::default()
+    }
 }
 
 /// Arms left "running" by a previous app run are reset to "defined": their
@@ -110,7 +114,11 @@ impl ExperimentStore {
             Ok(text) => match serde_json::from_str::<Vec<Experiment>>(&text) {
                 Ok(mut items) => {
                     let any_reset = reset_running(&mut items);
-                    let store = Self { path, items, persist: Persist::File };
+                    let store = Self {
+                        path,
+                        items,
+                        persist: Persist::File,
+                    };
                     if any_reset {
                         store.save()?;
                     }
@@ -140,7 +148,11 @@ impl ExperimentStore {
 
     /// A store that holds nothing until `connect` (see workspace_api).
     pub fn pending() -> Self {
-        Self { path: PathBuf::new(), items: Vec::new(), persist: Persist::Pending }
+        Self {
+            path: PathBuf::new(),
+            items: Vec::new(),
+            persist: Persist::Pending,
+        }
     }
 
     /// Load from the backend and write through to it from now on.

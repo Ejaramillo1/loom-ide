@@ -54,7 +54,10 @@ pub struct ProjectStore {
 }
 
 fn project_cols(p: &Project) -> crate::workspace_api::Columns {
-    crate::workspace_api::Columns { title: p.name.clone(), ..Default::default() }
+    crate::workspace_api::Columns {
+        title: p.name.clone(),
+        ..Default::default()
+    }
 }
 
 impl ProjectStore {
@@ -99,7 +102,11 @@ impl ProjectStore {
             .and_then(|v| v.as_str())
             .map(str::to_string)
             .filter(|id| projects.iter().any(|p| &p.id == id));
-        let data = Projects { version: 1, active_project_id, projects };
+        let data = Projects {
+            version: 1,
+            active_project_id,
+            projects,
+        };
         data.validate()?;
         self.data = data;
         self.original = None;
@@ -131,7 +138,11 @@ impl ProjectStore {
             if next.active_project_id != self.data.active_project_id {
                 use crate::workspace_api as api;
                 match &next.active_project_id {
-                    Some(id) => api::put_ui(api::SCOPE_PROJECTS, "active_project_id", &serde_json::Value::String(id.clone()))?,
+                    Some(id) => api::put_ui(
+                        api::SCOPE_PROJECTS,
+                        "active_project_id",
+                        &serde_json::Value::String(id.clone()),
+                    )?,
                     None => api::delete_ui(api::SCOPE_PROJECTS, "active_project_id")?,
                 }
             }

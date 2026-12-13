@@ -313,7 +313,10 @@ pub(crate) fn resolve_binary(
         return if p.is_file() {
             Ok(p)
         } else {
-            Err(format!("LOOM_SERVER_BIN points to {}, which is not a file.", p.display()))
+            Err(format!(
+                "LOOM_SERVER_BIN points to {}, which is not a file.",
+                p.display()
+            ))
         };
     }
     if let Some(p) = exe_dir.map(|d| d.join(name)).filter(|p| p.is_file()) {
@@ -450,7 +453,14 @@ pub(crate) fn probe(addr: &str) -> Probe {
         return Probe::Unreachable(format!("nothing listens at {addr}: {e}"));
     }
     // /health is the backend's cheap liveness route (no provider pings).
-    match crate::loom_http_raw_at(&sa.to_string(), "GET", "/health", None, Duration::from_secs(5), &[]) {
+    match crate::loom_http_raw_at(
+        &sa.to_string(),
+        "GET",
+        "/health",
+        None,
+        Duration::from_secs(5),
+        &[],
+    ) {
         Ok((status, _)) if (200..300).contains(&status) => Probe::Healthy,
         Ok((401 | 403, _)) => Probe::AuthRequired,
         Ok((status, _)) => Probe::Occupied(format!("/health answered HTTP {status}")),
@@ -490,7 +500,10 @@ pub(crate) mod job {
             unsafe {
                 let h = CreateJobObjectW(std::ptr::null(), std::ptr::null());
                 if h.is_null() {
-                    return Err(format!("CreateJobObjectW: {}", std::io::Error::last_os_error()));
+                    return Err(format!(
+                        "CreateJobObjectW: {}",
+                        std::io::Error::last_os_error()
+                    ));
                 }
                 let job = Job(h);
                 let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
@@ -502,7 +515,10 @@ pub(crate) mod job {
                     std::mem::size_of_val(&info) as u32,
                 );
                 if ok == 0 {
-                    return Err(format!("SetInformationJobObject: {}", std::io::Error::last_os_error()));
+                    return Err(format!(
+                        "SetInformationJobObject: {}",
+                        std::io::Error::last_os_error()
+                    ));
                 }
                 Ok(job)
             }
@@ -512,7 +528,10 @@ pub(crate) mod job {
             // SAFETY: the child's handle is valid while `child` is borrowed.
             let ok = unsafe { AssignProcessToJobObject(self.0, child.as_raw_handle() as HANDLE) };
             if ok == 0 {
-                return Err(format!("AssignProcessToJobObject: {}", std::io::Error::last_os_error()));
+                return Err(format!(
+                    "AssignProcessToJobObject: {}",
+                    std::io::Error::last_os_error()
+                ));
             }
             Ok(())
         }
@@ -614,7 +633,11 @@ fn apply(ev: Event) -> BackendStatus {
 }
 
 fn current() -> BackendStatus {
-    sup().status.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    sup()
+        .status
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
 }
 
 /// Sleep up to `d`; returns early (true) on shutdown or a restart request.
@@ -631,7 +654,10 @@ fn nap(d: Duration) -> bool {
         if left.is_zero() {
             return false;
         }
-        g = cv.wait_timeout(g, left).unwrap_or_else(|e| e.into_inner()).0;
+        g = cv
+            .wait_timeout(g, left)
+            .unwrap_or_else(|e| e.into_inner())
+            .0;
     }
 }
 
@@ -685,16 +711,27 @@ fn run_loop(addr: &str) {
                         stop_child();
                         return;
                     }
-                    apply(Event::Spawned { pid, binary: bin.display().to_string() });
-                    let Some(error) = watch_child(addr) else { return };
+                    apply(Event::Spawned {
+                        pid,
+                        binary: bin.display().to_string(),
+                    });
+                    let Some(error) = watch_child(addr) else {
+                        return;
+                    };
                     let restarts = current().restarts;
                     match restart_delay(restarts) {
                         Some(d) => {
-                            apply(Event::ChildExited { error, will_restart: true });
+                            apply(Event::ChildExited {
+                                error,
+                                will_restart: true,
+                            });
                             nap(d);
                         }
                         None => {
-                            apply(Event::ChildExited { error, will_restart: false });
+                            apply(Event::ChildExited {
+                                error,
+                                will_restart: false,
+                            });
                             gave_up = true;
                             nap(IDLE_POLL);
                         }
@@ -720,7 +757,11 @@ fn watch_external(addr: &str) {
     let mut unreachable = 0;
     let mut attempt = 0;
     loop {
-        let wait = if current().phase == Phase::Ready { READY_POLL } else { probe_backoff(attempt) };
+        let wait = if current().phase == Phase::Ready {
+            READY_POLL
+        } else {
+            probe_backoff(attempt)
+        };
         if nap(wait) {
             return;
         }
@@ -756,7 +797,11 @@ fn watch_child(addr: &str) -> Option<String> {
     let mut failures = 0u32;
     let mut attempt = 0u32;
     loop {
-        let wait = if current().phase == Phase::Ready { READY_POLL } else { probe_backoff(attempt) };
+        let wait = if current().phase == Phase::Ready {
+            READY_POLL
+        } else {
+            probe_backoff(attempt)
+        };
         let interrupted = nap(wait);
         if s.stopping.load(Ordering::SeqCst) {
             return None;
@@ -846,7 +891,9 @@ fn spawn_child(binary: &Path, addr: &str) -> Result<Managed, String> {
     if let Some(d) = data_dir().filter(|d| d.is_dir()) {
         cmd.current_dir(d);
     }
-    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -867,7 +914,11 @@ fn spawn_child(binary: &Path, addr: &str) -> Result<Managed, String> {
     if let Some(err) = child.stderr.take() {
         drain(err, tail.clone());
     }
-    Ok(Managed { child, tail, contained })
+    Ok(Managed {
+        child,
+        tail,
+        contained,
+    })
 }
 
 /// Keep the last lines of the child's output (for the error message) and
@@ -897,7 +948,10 @@ fn stop_child() {
         #[cfg(unix)]
         {
             // Ask politely first so the backend can checkpoint its database.
-            let _ = Command::new("kill").arg("-TERM").arg(m.child.id().to_string()).status();
+            let _ = Command::new("kill")
+                .arg("-TERM")
+                .arg(m.child.id().to_string())
+                .status();
             let deadline = Instant::now() + Duration::from_secs(5);
             while Instant::now() < deadline {
                 if let Ok(Some(_)) = m.child.try_wait() {
@@ -956,7 +1010,11 @@ mod tests {
     use super::*;
 
     fn status(phase: Phase, owner: Owner) -> BackendStatus {
-        BackendStatus { phase, owner, ..BackendStatus::initial("127.0.0.1:5006") }
+        BackendStatus {
+            phase,
+            owner,
+            ..BackendStatus::initial("127.0.0.1:5006")
+        }
     }
 
     fn this_exe() -> PathBuf {
@@ -1016,7 +1074,10 @@ mod tests {
     #[test]
     fn binary_not_found_says_how_to_fix() {
         let err = resolve_binary(None, None, None, "looms.exe").unwrap_err();
-        assert!(err.contains("LOOM_SERVER_BIN") && err.contains("PATH"), "{err}");
+        assert!(
+            err.contains("LOOM_SERVER_BIN") && err.contains("PATH"),
+            "{err}"
+        );
     }
 
     // --- address resolution ---
@@ -1024,7 +1085,12 @@ mod tests {
     #[test]
     fn addr_env_wins() {
         assert_eq!(
-            resolve_addr(Some(" 10.0.0.5:7000 ".into()), Some("h".into()), Some("1".into()), None),
+            resolve_addr(
+                Some(" 10.0.0.5:7000 ".into()),
+                Some("h".into()),
+                Some("1".into()),
+                None
+            ),
             "10.0.0.5:7000"
         );
     }
@@ -1037,7 +1103,10 @@ mod tests {
     #[test]
     fn addr_reads_looms_yaml_server_block_and_maps_wildcard_host() {
         let yaml = "storage:\n    http_port: 1\nserver:\n    host: 0.0.0.0\n    port: 60051\n    http_port: 5106  # rest\n    tls:\n        http_port: 9\nagents: {}\n";
-        assert_eq!(yaml_server_keys(yaml), (Some("0.0.0.0".into()), Some("5106".into())));
+        assert_eq!(
+            yaml_server_keys(yaml),
+            (Some("0.0.0.0".into()), Some("5106".into()))
+        );
         assert_eq!(resolve_addr(None, None, None, Some(yaml)), "127.0.0.1:5106");
     }
 
@@ -1054,7 +1123,10 @@ mod tests {
     fn addr_zero_or_bad_port_falls_back_to_5006() {
         let yaml = "server:\n  http_port: 0\n";
         assert_eq!(resolve_addr(None, None, None, Some(yaml)), "127.0.0.1:5006");
-        assert_eq!(resolve_addr(None, None, Some("abc".into()), None), "127.0.0.1:5006");
+        assert_eq!(
+            resolve_addr(None, None, Some("abc".into()), None),
+            "127.0.0.1:5006"
+        );
     }
 
     #[test]
@@ -1086,33 +1158,48 @@ mod tests {
     #[test]
     fn healthy_backend_is_attached_never_spawned() {
         assert_eq!(decide(&Probe::Healthy, A, true, &bin()), Decision::Attach);
-        assert_eq!(decide(&Probe::AuthRequired, A, true, &bin()), Decision::Attach);
+        assert_eq!(
+            decide(&Probe::AuthRequired, A, true, &bin()),
+            Decision::Attach
+        );
     }
 
     #[test]
     fn unreachable_loopback_spawns() {
         let p = Probe::Unreachable("refused".into());
-        assert_eq!(decide(&p, A, true, &bin()), Decision::Spawn(PathBuf::from("looms.exe")));
+        assert_eq!(
+            decide(&p, A, true, &bin()),
+            Decision::Spawn(PathBuf::from("looms.exe"))
+        );
     }
 
     #[test]
     fn occupied_port_is_refused() {
         let p = Probe::Occupied("HTTP 404".into());
-        assert!(matches!(decide(&p, A, true, &bin()), Decision::Refuse(r) if r.contains("HTTP 404")));
+        assert!(
+            matches!(decide(&p, A, true, &bin()), Decision::Refuse(r) if r.contains("HTTP 404"))
+        );
     }
 
     #[test]
     fn remote_address_is_never_spawned() {
         let p = Probe::Unreachable("refused".into());
-        assert!(matches!(decide(&p, "10.0.0.5:5006", true, &bin()), Decision::Refuse(_)));
+        assert!(matches!(
+            decide(&p, "10.0.0.5:5006", true, &bin()),
+            Decision::Refuse(_)
+        ));
     }
 
     #[test]
     fn opt_out_and_missing_binary_refuse() {
         let p = Probe::Unreachable("refused".into());
-        assert!(matches!(decide(&p, A, false, &bin()), Decision::Refuse(r) if r.contains("LOOM_MANAGE_BACKEND")));
+        assert!(
+            matches!(decide(&p, A, false, &bin()), Decision::Refuse(r) if r.contains("LOOM_MANAGE_BACKEND"))
+        );
         let missing = Err("Cannot find looms.exe".to_string());
-        assert!(matches!(decide(&p, A, true, &missing), Decision::Refuse(r) if r.contains("Cannot find")));
+        assert!(
+            matches!(decide(&p, A, true, &missing), Decision::Refuse(r) if r.contains("Cannot find"))
+        );
     }
 
     // --- state transitions ---
@@ -1120,8 +1207,17 @@ mod tests {
     #[test]
     fn spawn_then_healthy_is_ready_and_owned() {
         let s = BackendStatus::initial(A);
-        let s = next(&s, Event::Spawned { pid: 42, binary: "looms.exe".into() });
-        assert_eq!((s.phase, s.owner, s.pid), (Phase::Starting, Owner::Desktop, Some(42)));
+        let s = next(
+            &s,
+            Event::Spawned {
+                pid: 42,
+                binary: "looms.exe".into(),
+            },
+        );
+        assert_eq!(
+            (s.phase, s.owner, s.pid),
+            (Phase::Starting, Owner::Desktop, Some(42))
+        );
         let s = next(&s, Event::Healthy);
         assert_eq!(s.phase, Phase::Ready);
         assert!(s.detail.contains("pid 42"), "{}", s.detail);
@@ -1130,13 +1226,19 @@ mod tests {
     #[test]
     fn attach_is_external() {
         let s = next(&BackendStatus::initial(A), Event::Attached);
-        assert_eq!((s.phase, s.owner, s.pid), (Phase::Ready, Owner::External, None));
+        assert_eq!(
+            (s.phase, s.owner, s.pid),
+            (Phase::Ready, Owner::External, None)
+        );
     }
 
     #[test]
     fn failed_probe_while_starting_stays_starting() {
         let s = status(Phase::Starting, Owner::Desktop);
-        assert_eq!(next(&s, Event::Unhealthy("refused".into())).phase, Phase::Starting);
+        assert_eq!(
+            next(&s, Event::Unhealthy("refused".into())).phase,
+            Phase::Starting
+        );
     }
 
     #[test]
@@ -1152,9 +1254,21 @@ mod tests {
     fn crash_with_budget_restarts_then_gives_up() {
         let mut s = status(Phase::Ready, Owner::Desktop);
         s.pid = Some(7);
-        let s = next(&s, Event::ChildExited { error: "exit 1".into(), will_restart: true });
+        let s = next(
+            &s,
+            Event::ChildExited {
+                error: "exit 1".into(),
+                will_restart: true,
+            },
+        );
         assert_eq!((s.phase, s.restarts, s.pid), (Phase::Degraded, 1, None));
-        let s = next(&s, Event::ChildExited { error: "exit 2".into(), will_restart: false });
+        let s = next(
+            &s,
+            Event::ChildExited {
+                error: "exit 2".into(),
+                will_restart: false,
+            },
+        );
         assert_eq!((s.phase, s.owner), (Phase::Stopped, Owner::None));
         assert_eq!(s.last_error.as_deref(), Some("exit 2"));
     }
@@ -1168,15 +1282,24 @@ mod tests {
 
     #[test]
     fn spawn_failure_and_refusal_stop_with_error() {
-        let s = next(&BackendStatus::initial(A), Event::SpawnFailed("no such file".into()));
-        assert_eq!((s.phase, s.last_error.as_deref()), (Phase::Stopped, Some("no such file")));
+        let s = next(
+            &BackendStatus::initial(A),
+            Event::SpawnFailed("no such file".into()),
+        );
+        assert_eq!(
+            (s.phase, s.last_error.as_deref()),
+            (Phase::Stopped, Some("no such file"))
+        );
         let s = next(&BackendStatus::initial(A), Event::Refused("remote".into()));
         assert_eq!((s.phase, s.owner), (Phase::Stopped, Owner::None));
     }
 
     #[test]
     fn external_gone_degrades_and_drops_ownership() {
-        let s = next(&status(Phase::Ready, Owner::External), Event::ExternalGone("refused".into()));
+        let s = next(
+            &status(Phase::Ready, Owner::External),
+            Event::ExternalGone("refused".into()),
+        );
         assert_eq!((s.phase, s.owner), (Phase::Degraded, Owner::None));
     }
 
@@ -1185,7 +1308,10 @@ mod tests {
         let mut s = status(Phase::Ready, Owner::Desktop);
         s.pid = Some(9);
         let s = next(&s, Event::ShutDown);
-        assert_eq!((s.phase, s.owner, s.pid), (Phase::Stopped, Owner::None, None));
+        assert_eq!(
+            (s.phase, s.owner, s.pid),
+            (Phase::Stopped, Owner::None, None)
+        );
     }
 
     #[test]
@@ -1229,16 +1355,26 @@ mod tests {
             std::thread::sleep(Duration::from_millis(250));
         };
         eprintln!("ready status: {ready:?}");
-        assert_eq!((ready.phase, ready.owner), (Phase::Ready, Owner::Desktop), "{ready:?}");
+        assert_eq!(
+            (ready.phase, ready.owner),
+            (Phase::Ready, Owner::Desktop),
+            "{ready:?}"
+        );
         let pid = ready.pid.expect("managed pid");
         assert_eq!(probe(&addr), Probe::Healthy);
         shutdown();
         let stopped = current();
         eprintln!("after shutdown: {stopped:?}");
-        assert_eq!((stopped.phase, stopped.owner, stopped.pid), (Phase::Stopped, Owner::None, None));
+        assert_eq!(
+            (stopped.phase, stopped.owner, stopped.pid),
+            (Phase::Stopped, Owner::None, None)
+        );
         assert!(sup().child.lock().unwrap().is_none());
         std::thread::sleep(Duration::from_millis(500));
-        assert!(matches!(probe(&addr), Probe::Unreachable(_)), "pid {pid} still answers");
+        assert!(
+            matches!(probe(&addr), Probe::Unreachable(_)),
+            "pid {pid} still answers"
+        );
     }
 
     // --- crash containment (Windows) ---
@@ -1288,10 +1424,16 @@ mod tests {
         drop(job);
         let deadline = Instant::now() + Duration::from_secs(10);
         while contained.try_wait().unwrap().is_none() {
-            assert!(Instant::now() < deadline, "contained child survived job close");
+            assert!(
+                Instant::now() < deadline,
+                "contained child survived job close"
+            );
             std::thread::sleep(Duration::from_millis(100));
         }
-        assert!(independent.try_wait().unwrap().is_none(), "independent process was killed");
+        assert!(
+            independent.try_wait().unwrap().is_none(),
+            "independent process was killed"
+        );
         let _ = independent.kill();
         let _ = independent.wait();
     }
@@ -1306,7 +1448,10 @@ mod tests {
         let mut independent = sleeper();
         job.terminate();
         let _ = contained.wait();
-        assert!(independent.try_wait().unwrap().is_none(), "independent process was killed");
+        assert!(
+            independent.try_wait().unwrap().is_none(),
+            "independent process was killed"
+        );
         let _ = independent.kill();
         let _ = independent.wait();
     }
@@ -1337,7 +1482,13 @@ mod tests {
     fn desktop_crash_takes_managed_child_but_not_independent_one() {
         let mut independent = sleeper();
         let mut desktop = Command::new(std::env::current_exe().unwrap())
-            .args(["backend::tests::crash_helper_desktop", "--exact", "--ignored", "--nocapture", "--test-threads=1"])
+            .args([
+                "backend::tests::crash_helper_desktop",
+                "--exact",
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
             .env("LOOM_JOB_CRASH_HELPER", "1")
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -1348,13 +1499,22 @@ mod tests {
             .lines()
             .map_while(Result::ok)
             // libtest prints "test … " on the same line first.
-            .find_map(|l| l.split_once("CONTAINED_PID=").and_then(|(_, p)| p.trim().parse().ok()))
+            .find_map(|l| {
+                l.split_once("CONTAINED_PID=")
+                    .and_then(|(_, p)| p.trim().parse().ok())
+            })
             .expect("helper reported no pid");
         assert!(alive(pid), "contained child not running before the crash");
         desktop.kill().unwrap(); // TerminateProcess: a crash, not a shutdown
         let _ = desktop.wait();
-        assert!(wait_gone(pid), "contained child {pid} outlived the crashed Desktop");
-        assert!(independent.try_wait().unwrap().is_none(), "independent process was killed");
+        assert!(
+            wait_gone(pid),
+            "contained child {pid} outlived the crashed Desktop"
+        );
+        assert!(
+            independent.try_wait().unwrap().is_none(),
+            "independent process was killed"
+        );
         let _ = independent.kill();
         let _ = independent.wait();
     }
@@ -1362,7 +1522,14 @@ mod tests {
     #[test]
     fn probe_of_a_closed_port_is_unreachable() {
         // Bind then drop to get a port nothing listens on.
-        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-        assert!(matches!(probe(&format!("127.0.0.1:{port}")), Probe::Unreachable(_)));
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        assert!(matches!(
+            probe(&format!("127.0.0.1:{port}")),
+            Probe::Unreachable(_)
+        ));
     }
 }

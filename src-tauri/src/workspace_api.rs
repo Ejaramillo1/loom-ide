@@ -46,8 +46,7 @@ pub(crate) const SCOPE_ORDER: &str = "desktop.order";
 /// Who Desktop records as the author of a change.
 const CHANGED_BY: &str = "loom-desktop";
 
-pub(crate) const NOT_CONNECTED: &str =
-    "WORKSPACE_NOT_CONNECTED: Loom Desktop is not connected to its Loom backend yet; nothing was saved.";
+pub(crate) const NOT_CONNECTED: &str = "WORKSPACE_NOT_CONNECTED: Loom Desktop is not connected to its Loom backend yet; nothing was saved.";
 
 static CONNECTED: AtomicBool = AtomicBool::new(false);
 
@@ -82,9 +81,17 @@ pub(crate) struct Record {
     pub data_json: String,
     #[serde(deserialize_with = "de_i64")]
     pub version: i64,
-    #[serde(rename = "createdAtMs", alias = "created_at_ms", deserialize_with = "de_i64")]
+    #[serde(
+        rename = "createdAtMs",
+        alias = "created_at_ms",
+        deserialize_with = "de_i64"
+    )]
     pub created_at_ms: i64,
-    #[serde(rename = "deletedAtMs", alias = "deleted_at_ms", deserialize_with = "de_i64")]
+    #[serde(
+        rename = "deletedAtMs",
+        alias = "deleted_at_ms",
+        deserialize_with = "de_i64"
+    )]
     pub deleted_at_ms: i64,
 }
 
@@ -123,13 +130,27 @@ fn request(method: &str, path: &str, body: Option<Value>) -> Result<Value, Strin
 }
 
 pub(crate) fn list_records(kind: &str) -> Result<Vec<Record>, String> {
-    let v = request("GET", &format!("/v1/workspace/records?kind={}", percent_encode(kind)), None)?;
-    let records: Vec<Record> = serde_json::from_value(v.get("records").cloned().unwrap_or(json!([])))
-        .map_err(|e| format!("Unexpected workspace records response: {e}"))?;
-    Ok(records.into_iter().filter(|r| r.deleted_at_ms == 0).collect())
+    let v = request(
+        "GET",
+        &format!("/v1/workspace/records?kind={}", percent_encode(kind)),
+        None,
+    )?;
+    let records: Vec<Record> =
+        serde_json::from_value(v.get("records").cloned().unwrap_or(json!([])))
+            .map_err(|e| format!("Unexpected workspace records response: {e}"))?;
+    Ok(records
+        .into_iter()
+        .filter(|r| r.deleted_at_ms == 0)
+        .collect())
 }
 
-fn put_record(kind: &str, id: &str, data: &str, cols: &Columns, expected: i64) -> Result<Record, String> {
+fn put_record(
+    kind: &str,
+    id: &str,
+    data: &str,
+    cols: &Columns,
+    expected: i64,
+) -> Result<Record, String> {
     let body = json!({
         "record": {
             "kind": kind, "id": id, "dataJson": data,
@@ -141,7 +162,11 @@ fn put_record(kind: &str, id: &str, data: &str, cols: &Columns, expected: i64) -
     });
     let v = request(
         "PUT",
-        &format!("/v1/workspace/records/{}/{}", percent_encode(kind), percent_encode(id)),
+        &format!(
+            "/v1/workspace/records/{}/{}",
+            percent_encode(kind),
+            percent_encode(id)
+        ),
         Some(body),
     )?;
     serde_json::from_value(v.get("record").cloned().unwrap_or(Value::Null))
@@ -163,9 +188,14 @@ fn delete_record(kind: &str, id: &str) -> Result<(), String> {
 
 /// Every value in a UI state scope, key to parsed JSON.
 pub(crate) fn list_ui(scope: &str) -> Result<HashMap<String, Value>, String> {
-    let v = request("GET", &format!("/v1/workspace/ui-state?scope={}", percent_encode(scope)), None)?;
-    let states: Vec<UiValue> = serde_json::from_value(v.get("states").cloned().unwrap_or(json!([])))
-        .map_err(|e| format!("Unexpected UI state response: {e}"))?;
+    let v = request(
+        "GET",
+        &format!("/v1/workspace/ui-state?scope={}", percent_encode(scope)),
+        None,
+    )?;
+    let states: Vec<UiValue> =
+        serde_json::from_value(v.get("states").cloned().unwrap_or(json!([])))
+            .map_err(|e| format!("Unexpected UI state response: {e}"))?;
     Ok(states
         .into_iter()
         .map(|s| {
@@ -179,7 +209,11 @@ pub(crate) fn put_ui(scope: &str, key: &str, value: &Value) -> Result<(), String
     let body = json!({ "state": { "scope": scope, "key": key, "valueJson": value.to_string() } });
     request(
         "PUT",
-        &format!("/v1/workspace/ui-state/{}/{}", percent_encode(scope), percent_encode(key)),
+        &format!(
+            "/v1/workspace/ui-state/{}/{}",
+            percent_encode(scope),
+            percent_encode(key)
+        ),
         Some(body),
     )
     .map(|_| ())
@@ -188,7 +222,11 @@ pub(crate) fn put_ui(scope: &str, key: &str, value: &Value) -> Result<(), String
 pub(crate) fn delete_ui(scope: &str, key: &str) -> Result<(), String> {
     request(
         "DELETE",
-        &format!("/v1/workspace/ui-state/{}/{}", percent_encode(scope), percent_encode(key)),
+        &format!(
+            "/v1/workspace/ui-state/{}/{}",
+            percent_encode(scope),
+            percent_encode(key)
+        ),
         None,
     )
     .map(|_| ())
@@ -202,13 +240,24 @@ pub(crate) fn get_ui_raw(scope: &str, key: &str) -> Result<Option<(String, i64)>
         key: String,
         #[serde(rename = "valueJson", alias = "value_json")]
         value_json: String,
-        #[serde(rename = "updatedAtMs", alias = "updated_at_ms", deserialize_with = "de_i64")]
+        #[serde(
+            rename = "updatedAtMs",
+            alias = "updated_at_ms",
+            deserialize_with = "de_i64"
+        )]
         updated_at_ms: i64,
     }
-    let v = request("GET", &format!("/v1/workspace/ui-state?scope={}", percent_encode(scope)), None)?;
+    let v = request(
+        "GET",
+        &format!("/v1/workspace/ui-state?scope={}", percent_encode(scope)),
+        None,
+    )?;
     let states: Vec<Raw> = serde_json::from_value(v.get("states").cloned().unwrap_or(json!([])))
         .map_err(|e| format!("Unexpected UI state response: {e}"))?;
-    Ok(states.into_iter().find(|s| s.key == key).map(|s| (s.value_json, s.updated_at_ms)))
+    Ok(states
+        .into_iter()
+        .find(|s| s.key == key)
+        .map(|s| (s.value_json, s.updated_at_ms)))
 }
 
 // ---------------------------------------------------------------------------
@@ -226,18 +275,31 @@ pub(crate) struct WireNote {
     pub markdown: String,
     #[serde(deserialize_with = "de_i64")]
     pub version: i64,
-    #[serde(rename = "updatedAtMs", alias = "updated_at_ms", deserialize_with = "de_i64")]
+    #[serde(
+        rename = "updatedAtMs",
+        alias = "updated_at_ms",
+        deserialize_with = "de_i64"
+    )]
     pub updated_at_ms: i64,
 }
 
 pub(crate) fn list_notes(project: &str) -> Result<Vec<WireNote>, String> {
-    let v = request("GET", &format!("/v1/notes?projectId={}", percent_encode(project)), None)?;
+    let v = request(
+        "GET",
+        &format!("/v1/notes?projectId={}", percent_encode(project)),
+        None,
+    )?;
     serde_json::from_value(v.get("notes").cloned().unwrap_or(json!([])))
         .map_err(|e| format!("Unexpected notes response: {e}"))
 }
 
 /// Create or update the note at `path`; `expected` > 0 guards the version.
-pub(crate) fn save_note(project: &str, path: &str, markdown: &str, expected: i64) -> Result<WireNote, String> {
+pub(crate) fn save_note(
+    project: &str,
+    path: &str,
+    markdown: &str,
+    expected: i64,
+) -> Result<WireNote, String> {
     let v = request(
         "POST",
         "/v1/notes",
@@ -259,10 +321,18 @@ pub(crate) fn note_history(id: &str) -> Result<Vec<(i64, String)>, String> {
         version: i64,
         markdown: String,
     }
-    let v = request("GET", &format!("/v1/notes/{}/history", percent_encode(id)), None)?;
-    let versions: Vec<Version> = serde_json::from_value(v.get("versions").cloned().unwrap_or(json!([])))
-        .map_err(|e| format!("Unexpected note history response: {e}"))?;
-    Ok(versions.into_iter().map(|v| (v.version, v.markdown)).collect())
+    let v = request(
+        "GET",
+        &format!("/v1/notes/{}/history", percent_encode(id)),
+        None,
+    )?;
+    let versions: Vec<Version> =
+        serde_json::from_value(v.get("versions").cloned().unwrap_or(json!([])))
+            .map_err(|e| format!("Unexpected note history response: {e}"))?;
+    Ok(versions
+        .into_iter()
+        .map(|v| (v.version, v.markdown))
+        .collect())
 }
 
 /// Import Markdown files with their earlier versions (idempotent).
@@ -281,8 +351,15 @@ pub(crate) fn import_markdown(project: &str, files: &[Value]) -> Result<Value, S
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Op {
-    Put { id: String, data: String, cols: Columns, expected: i64 },
-    Delete { id: String },
+    Put {
+        id: String,
+        data: String,
+        cols: Columns,
+        expected: i64,
+    },
+    Delete {
+        id: String,
+    },
     Order(Vec<String>),
 }
 
@@ -296,7 +373,10 @@ pub(crate) struct Mirror {
 
 impl Mirror {
     pub(crate) fn new(kind: &'static str) -> Self {
-        Self { kind, ..Default::default() }
+        Self {
+            kind,
+            ..Default::default()
+        }
     }
 
     /// Load every live record of `kind`, in Desktop's saved order (else the
@@ -317,11 +397,17 @@ impl Mirror {
         mut records: Vec<Record>,
         order: &[String],
     ) -> Result<(Self, Vec<T>), String> {
-        let pos: HashMap<&str, usize> = order.iter().enumerate().map(|(i, id)| (id.as_str(), i)).collect();
+        let pos: HashMap<&str, usize> = order
+            .iter()
+            .enumerate()
+            .map(|(i, id)| (id.as_str(), i))
+            .collect();
         records.sort_by(|a, b| {
             let pa = pos.get(a.id.as_str()).copied().unwrap_or(usize::MAX);
             let pb = pos.get(b.id.as_str()).copied().unwrap_or(usize::MAX);
-            pa.cmp(&pb).then(a.created_at_ms.cmp(&b.created_at_ms)).then(a.id.cmp(&b.id))
+            pa.cmp(&pb)
+                .then(a.created_at_ms.cmp(&b.created_at_ms))
+                .then(a.id.cmp(&b.id))
         });
         let mut mirror = Self::new(kind);
         let mut items = Vec::with_capacity(records.len());
@@ -350,8 +436,18 @@ impl Mirror {
             let data = serde_json::to_string(item).map_err(|e| e.to_string())?;
             match self.known.get(&key) {
                 Some((_, old)) if *old == data => {}
-                Some((version, _)) => ops.push(Op::Put { id: key.clone(), data, cols: cols(item), expected: *version }),
-                None => ops.push(Op::Put { id: key.clone(), data, cols: cols(item), expected: 0 }),
+                Some((version, _)) => ops.push(Op::Put {
+                    id: key.clone(),
+                    data,
+                    cols: cols(item),
+                    expected: *version,
+                }),
+                None => ops.push(Op::Put {
+                    id: key.clone(),
+                    data,
+                    cols: cols(item),
+                    expected: 0,
+                }),
             }
             seen.insert(key.clone());
             order.push(key);
@@ -375,7 +471,12 @@ impl Mirror {
     ) -> Result<(), String> {
         for op in self.plan(items, id, cols)? {
             match op {
-                Op::Put { id, data, cols, expected } => {
+                Op::Put {
+                    id,
+                    data,
+                    cols,
+                    expected,
+                } => {
                     let r = put_record(self.kind, &id, &data, &cols, expected)?;
                     self.known.insert(id, (r.version, data));
                 }
@@ -419,8 +520,15 @@ pub(crate) fn legacy_files(dir: &Path) -> HashMap<String, String> {
 }
 
 /// The ids in a legacy file, in file order: the first display order.
-pub(crate) fn file_order(files: &HashMap<String, String>, name: &str, list_key: Option<&str>) -> Vec<String> {
-    let Some(v) = files.get(name).and_then(|t| serde_json::from_str::<Value>(t).ok()) else {
+pub(crate) fn file_order(
+    files: &HashMap<String, String>,
+    name: &str,
+    list_key: Option<&str>,
+) -> Vec<String> {
+    let Some(v) = files
+        .get(name)
+        .and_then(|t| serde_json::from_str::<Value>(t).ok())
+    else {
         return Vec::new();
     };
     let list = match list_key {
@@ -465,7 +573,10 @@ fn wait_for_backend(timeout: Duration) -> Result<(), String> {
     }
 }
 
-pub(crate) fn import(files: &HashMap<String, String>, local_storage: &HashMap<String, String>) -> Result<Value, String> {
+pub(crate) fn import(
+    files: &HashMap<String, String>,
+    local_storage: &HashMap<String, String>,
+) -> Result<Value, String> {
     request(
         "POST",
         "/v1/workspace:importDesktopState",
@@ -501,10 +612,20 @@ pub(crate) async fn workspace_connect(
         };
         let local_storage = list_ui(SCOPE_LOCAL_STORAGE)?
             .into_iter()
-            .map(|(k, v)| (k, v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string())))
+            .map(|(k, v)| {
+                (
+                    k,
+                    v.as_str()
+                        .map(str::to_string)
+                        .unwrap_or_else(|| v.to_string()),
+                )
+            })
             .collect();
         Ok(ConnectReport {
-            already_imported: result.get("alreadyImported").and_then(Value::as_bool).unwrap_or(false),
+            already_imported: result
+                .get("alreadyImported")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
             counts: result.get("counts").cloned().unwrap_or(Value::Null),
             notes,
             notes_error,
@@ -522,7 +643,10 @@ pub(crate) async fn workspace_connected() -> bool {
 
 /// Mirror one durable localStorage write (the webview keeps a local cache).
 #[tauri::command]
-pub(crate) async fn workspace_local_storage_set(key: String, value: Option<String>) -> Result<(), String> {
+pub(crate) async fn workspace_local_storage_set(
+    key: String,
+    value: Option<String>,
+) -> Result<(), String> {
     if !connected() {
         return Err(NOT_CONNECTED.into());
     }
@@ -545,7 +669,10 @@ mod tests {
     }
 
     fn item(id: &str, title: &str) -> Item {
-        Item { id: id.into(), title: title.into() }
+        Item {
+            id: id.into(),
+            title: title.into(),
+        }
     }
 
     fn rec(id: &str, title: &str, version: i64, created: i64) -> Record {
@@ -560,38 +687,62 @@ mod tests {
     }
 
     fn cols(i: &Item) -> Columns {
-        Columns { title: i.title.clone(), ..Default::default() }
+        Columns {
+            title: i.title.clone(),
+            ..Default::default()
+        }
     }
 
     #[test]
     fn load_orders_by_saved_order_then_creation() {
-        let records = vec![rec("c", "C", 1, 3), rec("a", "A", 1, 9), rec("b", "B", 1, 1)];
+        let records = vec![
+            rec("c", "C", 1, 3),
+            rec("a", "A", 1, 9),
+            rec("b", "B", 1, 1),
+        ];
         let (m, items) = Mirror::from_records::<Item>("work_item", records, &["a".into()]).unwrap();
-        assert_eq!(items.iter().map(|i| i.id.as_str()).collect::<Vec<_>>(), ["a", "b", "c"]);
+        assert_eq!(
+            items.iter().map(|i| i.id.as_str()).collect::<Vec<_>>(),
+            ["a", "b", "c"]
+        );
         assert_eq!(m.order, ["a", "b", "c"]);
     }
 
     #[test]
     fn unchanged_items_plan_no_writes() {
-        let (m, items) =
-            Mirror::from_records::<Item>("work_item", vec![rec("a", "A", 2, 1), rec("b", "B", 5, 2)], &[]).unwrap();
+        let (m, items) = Mirror::from_records::<Item>(
+            "work_item",
+            vec![rec("a", "A", 2, 1), rec("b", "B", 5, 2)],
+            &[],
+        )
+        .unwrap();
         assert!(m.plan(&items, |i| &i.id, cols).unwrap().is_empty());
     }
 
     #[test]
     fn plan_puts_changed_with_expected_version_creates_new_and_deletes_removed() {
-        let (m, mut items) =
-            Mirror::from_records::<Item>("work_item", vec![rec("a", "A", 2, 1), rec("b", "B", 5, 2)], &[]).unwrap();
+        let (m, mut items) = Mirror::from_records::<Item>(
+            "work_item",
+            vec![rec("a", "A", 2, 1), rec("b", "B", 5, 2)],
+            &[],
+        )
+        .unwrap();
         items[0].title = "A2".into();
         items.remove(1);
         items.push(item("n", "New"));
         let ops = m.plan(&items, |i| &i.id, cols).unwrap();
-        assert_eq!(ops[0], Op::Put {
-            id: "a".into(),
-            data: serde_json::to_string(&item("a", "A2")).unwrap(),
-            cols: Columns { title: "A2".into(), ..Default::default() },
-            expected: 2,
-        });
+        assert_eq!(
+            ops[0],
+            Op::Put {
+                id: "a".into(),
+                data: serde_json::to_string(&item("a", "A2")).unwrap(),
+                cols: Columns {
+                    title: "A2".into(),
+                    ..Default::default()
+                },
+                expected: 2,
+            }
+        );
         assert!(matches!(&ops[1], Op::Put { id, expected: 0, .. } if id == "n"));
         assert_eq!(ops[2], Op::Delete { id: "b".into() });
         assert_eq!(ops[3], Op::Order(vec!["a".into(), "n".into()]));
@@ -600,10 +751,17 @@ mod tests {
 
     #[test]
     fn reorder_alone_writes_only_the_order() {
-        let (m, mut items) =
-            Mirror::from_records::<Item>("work_item", vec![rec("a", "A", 1, 1), rec("b", "B", 1, 2)], &[]).unwrap();
+        let (m, mut items) = Mirror::from_records::<Item>(
+            "work_item",
+            vec![rec("a", "A", 1, 1), rec("b", "B", 1, 2)],
+            &[],
+        )
+        .unwrap();
         items.swap(0, 1);
-        assert_eq!(m.plan(&items, |i| &i.id, cols).unwrap(), vec![Op::Order(vec!["b".into(), "a".into()])]);
+        assert_eq!(
+            m.plan(&items, |i| &i.id, cols).unwrap(),
+            vec![Op::Order(vec!["b".into(), "a".into()])]
+        );
     }
 
     #[test]
@@ -616,17 +774,43 @@ mod tests {
     #[test]
     fn pending_stores_refuse_writes_until_connected() {
         let mut work = crate::store::WorkStore::pending();
-        assert!(work.add("x".into(), None).unwrap_err().starts_with("WORKSPACE_NOT_CONNECTED"));
+        assert!(
+            work.add("x".into(), None)
+                .unwrap_err()
+                .starts_with("WORKSPACE_NOT_CONNECTED")
+        );
         let mut projects = crate::project::ProjectStore::pending();
-        assert!(projects.create("p".into(), "".into()).unwrap_err().starts_with("WORKSPACE_NOT_CONNECTED"));
-        assert!(projects.list().projects.is_empty(), "a refused project write is not kept");
+        assert!(
+            projects
+                .create("p".into(), "".into())
+                .unwrap_err()
+                .starts_with("WORKSPACE_NOT_CONNECTED")
+        );
+        assert!(
+            projects.list().projects.is_empty(),
+            "a refused project write is not kept"
+        );
         let intents = crate::store::IntentStore::pending();
-        assert!(intents.save().unwrap_err().starts_with("WORKSPACE_NOT_CONNECTED"));
+        assert!(
+            intents
+                .save()
+                .unwrap_err()
+                .starts_with("WORKSPACE_NOT_CONNECTED")
+        );
         let experiments = crate::experiment::ExperimentStore::pending();
-        assert!(experiments.save().unwrap_err().starts_with("WORKSPACE_NOT_CONNECTED"));
+        assert!(
+            experiments
+                .save()
+                .unwrap_err()
+                .starts_with("WORKSPACE_NOT_CONNECTED")
+        );
         let mut ws = crate::workspace::WorkspaceStore::pending();
         let here = std::env::current_dir().unwrap();
-        assert!(ws.open(&here.display().to_string()).unwrap_err().starts_with("WORKSPACE_NOT_CONNECTED"));
+        assert!(
+            ws.open(&here.display().to_string())
+                .unwrap_err()
+                .starts_with("WORKSPACE_NOT_CONNECTED")
+        );
     }
 
     #[test]
@@ -641,8 +825,14 @@ mod tests {
     #[test]
     fn file_order_reads_ids_from_lists_and_containers() {
         let mut files = HashMap::new();
-        files.insert("work.json".to_string(), r#"[{"id":"w1"},{"id":"w2"},{"x":1}]"#.to_string());
-        files.insert("intents.json".to_string(), r#"{"active_intent_id":null,"intents":[{"id":"i1"}]}"#.to_string());
+        files.insert(
+            "work.json".to_string(),
+            r#"[{"id":"w1"},{"id":"w2"},{"x":1}]"#.to_string(),
+        );
+        files.insert(
+            "intents.json".to_string(),
+            r#"{"active_intent_id":null,"intents":[{"id":"i1"}]}"#.to_string(),
+        );
         assert_eq!(file_order(&files, "work.json", None), ["w1", "w2"]);
         assert_eq!(file_order(&files, "intents.json", Some("intents")), ["i1"]);
         assert!(file_order(&files, "missing.json", None).is_empty());

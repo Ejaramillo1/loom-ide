@@ -2198,8 +2198,8 @@ async fn get_trace(trace_id: String, source: Option<String>) -> Result<Trace, St
             None,
             &[],
         )?;
-        let mut trace: Trace = serde_json::from_value(value)
-            .map_err(|e| format!("Unexpected trace response: {e}"))?;
+        let mut trace: Trace =
+            serde_json::from_value(value).map_err(|e| format!("Unexpected trace response: {e}"))?;
         trace.read_from = Some(read_from);
         Ok(trace)
     })
@@ -2214,7 +2214,10 @@ fn trace_read_target(source: Option<&str>) -> Result<(String, String), String> {
         // root-only warning (trace-browser.ts liveTraceRootOnly).
         Some(s) if s.eq_ignore_ascii_case("archive") => {
             let addr = loom_addr();
-            Ok((addr.clone(), format!("loom.db via connected Loom ({addr}), saved archive")))
+            Ok((
+                addr.clone(),
+                format!("loom.db via connected Loom ({addr}), saved archive"),
+            ))
         }
         Some(raw) => {
             let addr = trace_index::trace_source_addr(raw)?;
