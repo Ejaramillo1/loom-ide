@@ -300,6 +300,7 @@ let backendStatus: LoomBackendStatus | null = null;
 // localStorage) lives in the backend's loom.db; init connects first.
 let workspaceConnected = false;
 let workspaceError = "";
+let workspaceNotesError = "";
 
 /** Import the legacy local data once and load it from loom.db, before
     anything reads it. localStorage stays as a cache the backend mirrors. */
@@ -312,6 +313,7 @@ async function connectWorkspaceAtStartup(): Promise<void> {
     installMirror(localStorage, (key, value) => setWorkspaceLocalStorage(key, value));
     workspaceConnected = true;
     workspaceError = "";
+    if (report.notes_error) workspaceNotesError = report.notes_error;
   } catch (err) {
     workspaceError = err instanceof Error ? err.message : String(err);
     console.error("Could not load your work from Loom:", workspaceError);
@@ -9217,6 +9219,7 @@ async function init() {
   // restored, so closing the panel never loses an unsent message.
   showChatHint();
   if (workspaceError) addChatError(`Your work could not be loaded from Loom, so changes will not be saved yet: ${workspaceError}`);
+  if (workspaceNotesError) addChatError(`Your existing Knowledge notes could not be imported into Loom (they are untouched on disk): ${workspaceNotesError}`);
   restoreChatDraft();
   renderStatusPill();
   $("#chat-text").addEventListener("input", saveChatDraft);

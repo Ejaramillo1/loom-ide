@@ -1518,6 +1518,9 @@ export const knowledgeSignature = () => vaultInvoke<VaultSignature>("knowledge_s
 export interface WorkspaceConnectReport {
   already_imported: boolean;
   counts: Record<string, number> | null;
+  /** Knowledge vault import counts, or why it stopped. */
+  notes: Record<string, number> | null;
+  notes_error: string | null;
   /** Durable localStorage values held by the backend. */
   local_storage: Record<string, string>;
 }

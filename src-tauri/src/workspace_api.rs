@@ -194,6 +194,86 @@ pub(crate) fn delete_ui(scope: &str, key: &str) -> Result<(), String> {
     .map(|_| ())
 }
 
+/// One UI state value as stored (compact JSON text) and when it changed.
+pub(crate) fn get_ui_raw(scope: &str, key: &str) -> Result<Option<(String, i64)>, String> {
+    #[derive(Deserialize, Default)]
+    #[serde(default)]
+    struct Raw {
+        key: String,
+        #[serde(rename = "valueJson", alias = "value_json")]
+        value_json: String,
+        #[serde(rename = "updatedAtMs", alias = "updated_at_ms", deserialize_with = "de_i64")]
+        updated_at_ms: i64,
+    }
+    let v = request("GET", &format!("/v1/workspace/ui-state?scope={}", percent_encode(scope)), None)?;
+    let states: Vec<Raw> = serde_json::from_value(v.get("states").cloned().unwrap_or(json!([])))
+        .map_err(|e| format!("Unexpected UI state response: {e}"))?;
+    Ok(states.into_iter().find(|s| s.key == key).map(|s| (s.value_json, s.updated_at_ms)))
+}
+
+// ---------------------------------------------------------------------------
+// Notes (NotesService)
+// ---------------------------------------------------------------------------
+
+/// The project Desktop's Knowledge vault lives under in NotesService.
+pub(crate) const VAULT_PROJECT: &str = "loom-desktop-vault";
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub(crate) struct WireNote {
+    pub id: String,
+    pub path: String,
+    pub markdown: String,
+    #[serde(deserialize_with = "de_i64")]
+    pub version: i64,
+    #[serde(rename = "updatedAtMs", alias = "updated_at_ms", deserialize_with = "de_i64")]
+    pub updated_at_ms: i64,
+}
+
+pub(crate) fn list_notes(project: &str) -> Result<Vec<WireNote>, String> {
+    let v = request("GET", &format!("/v1/notes?projectId={}", percent_encode(project)), None)?;
+    serde_json::from_value(v.get("notes").cloned().unwrap_or(json!([])))
+        .map_err(|e| format!("Unexpected notes response: {e}"))
+}
+
+/// Create or update the note at `path`; `expected` > 0 guards the version.
+pub(crate) fn save_note(project: &str, path: &str, markdown: &str, expected: i64) -> Result<WireNote, String> {
+    let v = request(
+        "POST",
+        "/v1/notes",
+        Some(json!({
+            "projectId": project, "path": path, "markdown": markdown,
+            "author": CHANGED_BY, "expectedVersion": expected,
+        })),
+    )?;
+    serde_json::from_value(v.get("note").cloned().unwrap_or(Value::Null))
+        .map_err(|e| format!("Unexpected note response: {e}"))
+}
+
+/// Every version of a note, oldest first: (version, markdown).
+pub(crate) fn note_history(id: &str) -> Result<Vec<(i64, String)>, String> {
+    #[derive(Deserialize, Default)]
+    #[serde(default)]
+    struct Version {
+        #[serde(deserialize_with = "de_i64")]
+        version: i64,
+        markdown: String,
+    }
+    let v = request("GET", &format!("/v1/notes/{}/history", percent_encode(id)), None)?;
+    let versions: Vec<Version> = serde_json::from_value(v.get("versions").cloned().unwrap_or(json!([])))
+        .map_err(|e| format!("Unexpected note history response: {e}"))?;
+    Ok(versions.into_iter().map(|v| (v.version, v.markdown)).collect())
+}
+
+/// Import Markdown files with their earlier versions (idempotent).
+pub(crate) fn import_markdown(project: &str, files: &[Value]) -> Result<Value, String> {
+    request(
+        "POST",
+        "/v1/notes:importMarkdown",
+        Some(json!({ "projectId": project, "files": files, "author": CHANGED_BY })),
+    )
+}
+
 // ---------------------------------------------------------------------------
 // Record mirror: what the backend holds for one kind, and the writes that
 // bring it in line with a store's items
@@ -360,6 +440,10 @@ pub(crate) fn file_order(files: &HashMap<String, String>, name: &str, list_key: 
 pub(crate) struct ConnectReport {
     pub already_imported: bool,
     pub counts: Value,
+    /// Knowledge vault import: counts, or the error that stopped it (the
+    /// rest of the workspace still connects).
+    pub notes: Value,
+    pub notes_error: Option<String>,
     /// The durable localStorage values the backend holds (backend wins).
     pub local_storage: HashMap<String, String>,
 }
@@ -411,6 +495,10 @@ pub(crate) async fn workspace_connect(
         let state = handle.state::<crate::AppState>();
         crate::connect_stores(&state, &files, documents.join("Loom"))?;
         CONNECTED.store(true, Ordering::SeqCst);
+        let (notes, notes_error) = match crate::knowledge::import_vault() {
+            Ok(v) => (v, None),
+            Err(e) => (Value::Null, Some(e)),
+        };
         let local_storage = list_ui(SCOPE_LOCAL_STORAGE)?
             .into_iter()
             .map(|(k, v)| (k, v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string())))
@@ -418,6 +506,8 @@ pub(crate) async fn workspace_connect(
         Ok(ConnectReport {
             already_imported: result.get("alreadyImported").and_then(Value::as_bool).unwrap_or(false),
             counts: result.get("counts").cloned().unwrap_or(Value::Null),
+            notes,
+            notes_error,
             local_storage,
         })
     })

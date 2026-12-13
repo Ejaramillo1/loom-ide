@@ -1,7 +1,7 @@
 //! The shared markdown vault. No application records or appearance settings live here.
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fs,
     io::{Read, Write},
     path::{Component, Path, PathBuf},
@@ -404,8 +404,55 @@ pub struct Vault {
     revision: String,
     hidden_ids: HashSet<String>,
     loom_markers: HashSet<String>,
+    backing: Backing,
 }
+
+/// Where the vault is kept: Markdown files on disk (tests and the legacy
+/// vault the import reads), or the backend's NotesService (loom.db). Every
+/// rule above the storage — provenance, review, links, audit — is the same.
+enum Backing {
+    Disk,
+    Remote(RemoteNotes),
+}
+
+/// The backend's view of the vault when it was opened.
+struct RemoteNotes {
+    /// Vault path -> (note id, version).
+    by_path: HashMap<String, (String, i64)>,
+    changed_at_ms: i64,
+}
+
+/// What `list` reports as the vault root in remote mode.
+const REMOTE_ROOT: &str = "loom.db (Loom notes)";
+/// UI state key (scope "knowledge") holding the ledger: edges and audit.
+const LEDGER_KEY: &str = "ledger";
+const CANVAS_KEY: &str = "Knowledge.canvas";
+
+fn remote_ledger() -> Result<(String, i64), String> {
+    use crate::workspace_api as api;
+    Ok(api::get_ui_raw(api::SCOPE_KNOWLEDGE, LEDGER_KEY)?.unwrap_or_default())
+}
+
 impl Vault {
+    /// Open the vault kept in the backend's NotesService.
+    pub fn open_remote() -> Result<Self, String> {
+        use crate::workspace_api as api;
+        let mut notes = Vec::new();
+        let mut by_path = HashMap::new();
+        let mut changed_at_ms = 0;
+        for n in api::list_notes(api::VAULT_PROJECT)? {
+            changed_at_ms = changed_at_ms.max(n.updated_at_ms);
+            notes.push(parse(&n.path, n.markdown)?);
+            by_path.insert(n.path, (n.id, n.version));
+        }
+        let (revision, ledger_at) = remote_ledger()?;
+        let backing = Backing::Remote(RemoteNotes {
+            by_path,
+            changed_at_ms: changed_at_ms.max(ledger_at),
+        });
+        Self::assemble(PathBuf::from(REMOTE_ROOT), notes, revision, backing)
+    }
+
     pub fn open(root: PathBuf) -> Result<Self, String> {
         reject_symlinks(&root)?;
         if let Some(raw) = read_optional(&root, PENDING, 64 * NOTE_CAP)? {
@@ -419,14 +466,18 @@ impl Vault {
         if revision.is_empty() && safe(&root, LEDGER)?.exists() {
             return Err("Ledger is empty; preserved for repair".into());
         }
+        let mut notes = Vec::new();
+        walk(&root, "", &mut notes)?;
+        Self::assemble(root, notes, revision, Backing::Disk)
+    }
+
+    fn assemble(root: PathBuf, mut notes: Vec<Note>, revision: String, backing: Backing) -> Result<Self, String> {
         let ledger = if revision.is_empty() {
             Ledger::default()
         } else {
             serde_json::from_str(&revision)
                 .map_err(|e| format!("Ledger unreadable; preserved: {e}"))?
         };
-        let mut notes = Vec::new();
-        walk(&root, "", &mut notes)?;
         let mut ids = HashSet::new();
         for note in &notes {
             if !ids.insert(note.meta.id.clone()) {
@@ -461,10 +512,14 @@ impl Vault {
             revision,
             hidden_ids,
             loom_markers,
+            backing,
         })
     }
     fn check(&self, revision: &str) -> Result<(), String> {
-        let disk = read_optional(&self.root, LEDGER, 32 * NOTE_CAP)?.unwrap_or_default();
+        let disk = match &self.backing {
+            Backing::Disk => read_optional(&self.root, LEDGER, 32 * NOTE_CAP)?.unwrap_or_default(),
+            Backing::Remote(_) => remote_ledger()?.0,
+        };
         if revision != self.revision || disk != self.revision {
             return Err("Knowledge links changed. Draft preserved; refresh before saving.".into());
         }
@@ -480,6 +535,9 @@ impl Vault {
     /// milliseconds — the watcher's change fingerprint. Hidden folders are
     /// skipped (notes never live there).
     pub fn changed_at_ms(&self) -> i64 {
+        if let Backing::Remote(r) = &self.backing {
+            return r.changed_at_ms;
+        }
         fn newest(path: &Path, best: &mut i64) {
             let Ok(read) = fs::read_dir(path) else { return };
             for entry in read.flatten() {
@@ -560,10 +618,24 @@ impl Vault {
     }
     pub fn read(&self, id: &str) -> Result<Detail, String> {
         let note = self.get(id)?.clone();
+        let mut versions = Vec::new();
+        if let Backing::Remote(r) = &self.backing {
+            if let Some((note_id, current)) = r.by_path.get(&note.path) {
+                for (version, markdown) in crate::workspace_api::note_history(note_id)? {
+                    if version == *current {
+                        continue;
+                    }
+                    let old = parse(&note.path, markdown)?;
+                    if old.meta.id != id {
+                        return Err("History ID mismatch; note preserved".into());
+                    }
+                    versions.push(old);
+                }
+            }
+        }
         let folder = format!(".loom/history/{id}");
         let path = safe(&self.root, &folder)?;
-        let mut versions = Vec::new();
-        if path.exists() {
+        if matches!(self.backing, Backing::Disk) && path.exists() {
             for entry in fs::read_dir(path).map_err(err)? {
                 let entry = entry.map_err(err)?;
                 let name = entry.file_name().to_string_lossy().into_owned();
@@ -608,6 +680,27 @@ impl Vault {
     }
     fn commit(&mut self, mut writes: Vec<WriteOp>, ledger: Ledger) -> Result<(), String> {
         self.check(&self.revision)?;
+        if let Backing::Remote(r) = &self.backing {
+            use crate::workspace_api as api;
+            // Each note save is its own backend version (history comes from
+            // there, so snapshot writes are dropped); expected_version stands
+            // in for the disk guard. Notes first, then the ledger, as the
+            // disk journal orders them.
+            for w in writes.iter().filter(|w| !w.path.starts_with(".loom/")) {
+                let path = w.path.replace('\\', "/");
+                let expected = match (&w.before, r.by_path.get(&path)) {
+                    (None, Some(_)) => return Err("Note path already exists".into()),
+                    (None, None) => 0,
+                    (Some(_), Some((_, version))) => *version,
+                    (Some(_), None) => return Err("Note moved or changed; draft preserved".into()),
+                };
+                api::save_note(api::VAULT_PROJECT, &path, &w.content, expected)?;
+            }
+            let value: serde_json::Value = serde_json::from_str(&json(&ledger)?).map_err(err)?;
+            api::put_ui(api::SCOPE_KNOWLEDGE, LEDGER_KEY, &value)?;
+            *self = Self::open_remote()?;
+            return Ok(());
+        }
         if let Some(raw) = read_optional(&self.root, PENDING, 64 * NOTE_CAP)? {
             let pending: Transaction = serde_json::from_str(&raw).map_err(err)?;
             if !pending.writes.is_empty() {
@@ -688,7 +781,11 @@ impl Vault {
             original: String::new(),
         };
         let content = note.encode()?;
-        if safe(&self.root, &note.path)?.exists() {
+        let taken = match &self.backing {
+            Backing::Disk => safe(&self.root, &note.path)?.exists(),
+            Backing::Remote(r) => r.by_path.contains_key(&note.path),
+        };
+        if taken {
             return Err("Note path already exists".into());
         }
         self.commit(
@@ -708,12 +805,14 @@ impl Vault {
         action: &str,
         detail: &str,
     ) -> Result<(), String> {
-        if read_optional(&self.root, &old.path, NOTE_CAP)?.as_deref() != Some(&old.original) {
-            return Err("Note changed on disk. Draft preserved; reopen before saving.".into());
-        }
         let history = format!(".loom/history/{}/v{}.md", old.meta.id, old.meta.version);
-        if safe(&self.root, &history)?.exists() {
-            return Err("Version snapshot already exists; preserved for inspection".into());
+        if matches!(self.backing, Backing::Disk) {
+            if read_optional(&self.root, &old.path, NOTE_CAP)?.as_deref() != Some(&old.original) {
+                return Err("Note changed on disk. Draft preserved; reopen before saving.".into());
+            }
+            if safe(&self.root, &history)?.exists() {
+                return Err("Version snapshot already exists; preserved for inspection".into());
+            }
         }
         note.meta.version = old.meta.version.checked_add(1).ok_or("Version overflow")?;
         note.meta.modified = now();
@@ -870,6 +969,11 @@ impl Vault {
     pub fn export_canvas(&self) -> Result<String, String> {
         let nodes: Vec<_> = self.notes.iter().enumerate().map(|(i,n)| serde_json::json!({"id":n.meta.id,"type":"file","file":n.path,"x":(i%4)*240,"y":(i/4)*148,"width":220,"height":128})).collect();
         let edges: Vec<_> = self.visible_edges().iter().enumerate().map(|(i,e)| serde_json::json!({"id":format!("e{i}"),"fromNode":e.from,"toNode":e.to,"label":e.kind})).collect();
+        if let Backing::Remote(_) = &self.backing {
+            use crate::workspace_api as api;
+            api::put_ui(api::SCOPE_KNOWLEDGE, CANVAS_KEY, &serde_json::json!({"nodes":nodes,"edges":edges}))?;
+            return Ok(format!("loom.db (UI state {}/{CANVAS_KEY})", api::SCOPE_KNOWLEDGE));
+        }
         atomic(
             &self.root,
             CANVAS,
@@ -996,20 +1100,85 @@ fn mirror_body(marker: &str, item: &serde_json::Value, kind: &str, fields: &[&st
     body
 }
 
+/// The vault lives in the backend's NotesService once Desktop is connected
+/// (workspace_api); before that there is nothing to read or write.
 fn with_vault<T>(f: impl FnOnce(&mut Vault) -> Result<T, String>) -> Result<T, String> {
     let _guard = ACCESS.lock().map_err(err)?;
-    f(&mut Vault::open(default_root())?)
+    if !crate::workspace_api::connected() {
+        return Err(crate::workspace_api::NOT_CONNECTED.into());
+    }
+    f(&mut Vault::open_remote()?)
+}
+
+/// Blocking vault work off the main thread (every call is HTTP now).
+async fn vault_task<T: Send + 'static>(
+    f: impl FnOnce(&mut Vault) -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    tauri::async_runtime::spawn_blocking(move || with_vault(f))
+        .await
+        .map_err(err)?
+}
+
+/// Import the legacy on-disk vault into NotesService, once: notes with
+/// their history snapshots as earlier versions (the backend skips an
+/// import it has seen), and the ledger when the backend has none yet.
+/// Reads the vault only; it is never written or replayed here.
+/// TODO(remove-local-files): delete the legacy vault after verification.
+pub(crate) fn import_vault() -> Result<serde_json::Value, String> {
+    use crate::workspace_api as api;
+    let root = default_root();
+    if !root.is_dir() {
+        return Ok(serde_json::Value::Null);
+    }
+    let mut notes = Vec::new();
+    walk(&root, "", &mut notes)?;
+    let mut files = Vec::with_capacity(notes.len());
+    for note in &notes {
+        let mut history: Vec<Note> = Vec::new();
+        let folder = format!(".loom/history/{}", note.meta.id);
+        if let Ok(read) = fs::read_dir(safe(&root, &folder)?) {
+            for entry in read.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name.starts_with('.') || !name.ends_with(".md") {
+                    continue;
+                }
+                let rel = format!("{folder}/{name}");
+                if let Some(raw) = read_optional(&root, &rel, NOTE_CAP)? {
+                    history.push(parse(&rel, raw)?);
+                }
+            }
+        }
+        history.sort_by_key(|n| n.meta.version);
+        files.push(serde_json::json!({
+            "path": note.path.replace('\\', "/"),
+            "markdown": note.original,
+            "history": history.into_iter().map(|n| n.original).collect::<Vec<_>>(),
+        }));
+    }
+    let counts = if files.is_empty() {
+        serde_json::Value::Null
+    } else {
+        api::import_markdown(api::VAULT_PROJECT, &files)?
+    };
+    if remote_ledger()?.0.is_empty() {
+        if let Some(raw) = read_optional(&root, LEDGER, 32 * NOTE_CAP)?.filter(|r| !r.trim().is_empty()) {
+            let ledger: Ledger = serde_json::from_str(&raw).map_err(|e| format!("Ledger unreadable: {e}"))?;
+            let value = serde_json::to_value(&ledger).map_err(err)?;
+            api::put_ui(api::SCOPE_KNOWLEDGE, LEDGER_KEY, &value)?;
+        }
+    }
+    Ok(counts)
 }
 #[tauri::command]
-pub fn knowledge_list(query: Option<String>) -> Result<Listing, String> {
-    with_vault(|v| Ok(v.list(query.as_deref().unwrap_or(""))))
+pub async fn knowledge_list(query: Option<String>) -> Result<Listing, String> {
+    vault_task(move |v| Ok(v.list(query.as_deref().unwrap_or("")))).await
 }
 #[tauri::command]
-pub fn knowledge_read(id: String) -> Result<Detail, String> {
-    with_vault(|v| v.read(&id))
+pub async fn knowledge_read(id: String) -> Result<Detail, String> {
+    vault_task(move |v| v.read(&id)).await
 }
 #[tauri::command]
-pub fn knowledge_create(
+pub async fn knowledge_create(
     title: String,
     body: String,
     kind: String,
@@ -1017,37 +1186,37 @@ pub fn knowledge_create(
     actor: Actor,
     revision: String,
 ) -> Result<String, String> {
-    with_vault(|v| v.create(&title, &body, &kind, &folder, actor, &revision))
+    vault_task(move |v| v.create(&title, &body, &kind, &folder, actor, &revision)).await
 }
 #[tauri::command]
-pub fn knowledge_save(note: Note, revision: String) -> Result<(), String> {
-    with_vault(|v| v.save(note, &revision, Actor::Human))
+pub async fn knowledge_save(note: Note, revision: String) -> Result<(), String> {
+    vault_task(move |v| v.save(note, &revision, Actor::Human)).await
 }
 #[tauri::command]
-pub fn knowledge_relate(edge: Edge, unlink: bool, revision: String) -> Result<(), String> {
-    with_vault(|v| v.relate(edge, unlink, &revision))
+pub async fn knowledge_relate(edge: Edge, unlink: bool, revision: String) -> Result<(), String> {
+    vault_task(move |v| v.relate(edge, unlink, &revision)).await
 }
 #[tauri::command]
-pub fn knowledge_review(
+pub async fn knowledge_review(
     id: String,
     approved: bool,
     reason: String,
     original: String,
     revision: String,
 ) -> Result<(), String> {
-    with_vault(|v| v.review(&id, approved, &reason, &original, &revision, Actor::Human))
+    vault_task(move |v| v.review(&id, approved, &reason, &original, &revision, Actor::Human)).await
 }
 #[tauri::command]
-pub fn knowledge_archive(id: String, original: String, revision: String) -> Result<(), String> {
-    with_vault(|v| v.archive(&id, &original, &revision, Actor::Human))
+pub async fn knowledge_archive(id: String, original: String, revision: String) -> Result<(), String> {
+    vault_task(move |v| v.archive(&id, &original, &revision, Actor::Human)).await
 }
 #[tauri::command]
-pub fn knowledge_restore(id: String, original: String, revision: String) -> Result<(), String> {
-    with_vault(|v| v.restore(&id, &original, &revision, Actor::Human))
+pub async fn knowledge_restore(id: String, original: String, revision: String) -> Result<(), String> {
+    vault_task(move |v| v.restore(&id, &original, &revision, Actor::Human)).await
 }
 #[tauri::command]
-pub fn knowledge_export_canvas() -> Result<String, String> {
-    with_vault(|v| v.export_canvas())
+pub async fn knowledge_export_canvas() -> Result<String, String> {
+    vault_task(|v| v.export_canvas()).await
 }
 
 // ---------------------------------------------------------------------------
@@ -1069,8 +1238,8 @@ pub struct VaultSignature {
 }
 
 #[tauri::command]
-pub fn knowledge_signature() -> Result<VaultSignature, String> {
-    with_vault(|v| {
+pub async fn knowledge_signature() -> Result<VaultSignature, String> {
+    vault_task(|v| {
         let list = v.list("");
         Ok(VaultSignature {
             notes: list.notes.len(),
@@ -1078,6 +1247,7 @@ pub fn knowledge_signature() -> Result<VaultSignature, String> {
             changed_at_ms: v.changed_at_ms(),
         })
     })
+    .await
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
