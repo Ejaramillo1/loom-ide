@@ -29,7 +29,6 @@ mod hawk;
 mod knowledge;
 #[path = "../../shared/navigation.rs"]
 mod navigation;
-mod trace_db;
 mod trace_index;
 mod trajectory_reader;
 use experiment::{Experiment, ExperimentStore};
@@ -2175,60 +2174,51 @@ async fn list_tools() -> Result<Vec<ToolDefinition>, String> {
     Ok(resp.tools)
 }
 
-/// Get an execution trace from Loom, a loopback source, or the selected archive.
+/// Get an execution trace. The connected Loom backend serves every stored
+/// trace from loom.db — live, persisted and imported archive alike — with its
+/// owner check. `source` "archive" is kept for the UI and reads the same
+/// store; a loopback address reads from that other Loom instead.
 #[tauri::command]
-async fn get_trace(
-    app: AppHandle,
-    trace_id: String,
-    source: Option<String>,
-) -> Result<Trace, String> {
+async fn get_trace(trace_id: String, source: Option<String>) -> Result<Trace, String> {
     if trace_id.trim().is_empty() {
         return Err("No trace ID provided.".to_string());
     }
-    if source.as_deref() == Some("archive") {
-        let data = app.path().app_data_dir().map_err(|e| e.to_string())?;
-        return tauri::async_runtime::spawn_blocking(move || {
-            trace_index::archived_trace(&data, &trace_id)
-        })
-        .await
-        .map_err(|e| e.to_string())?;
-    }
-    let addr = match source.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        Some(raw) => trace_index::trace_source_addr(raw)?,
-        None => loom_addr(),
-    };
-    let data = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    let (addr, read_from) = trace_read_target(source.as_deref())?;
     tauri::async_runtime::spawn_blocking(move || {
-        match loom_request_at(
+        let value = loom_request_at(
             &addr,
             "GET",
             &format!("/v1/traces/{}", percent_encode(&trace_id)),
             None,
             &[],
-        ) {
-            Ok(value) => {
-                let mut trace: Trace = serde_json::from_value(value.clone())
-                    .map_err(|e| format!("Unexpected trace response: {e}"))?;
-                trace.read_from = Some(format!("connected Loom ({addr})"));
-                // Keep a copy that survives Loom restarts and its in-memory
-                // trace limit. Best-effort and off this request's path.
-                trace_db::capture_live_in_background(data, addr, value);
-                Ok(trace)
-            }
-            // Loom cannot serve it (offline, or no longer holds it): a copy
-            // this installation captured earlier answers instead. Refusals
-            // (401/403) are returned as they are.
-            Err(e) if trace_db::live_fallback_allowed(&e) => {
-                match trace_db::live_trace(&data, &addr, &trace_id) {
-                    Ok(Some(trace)) => Ok(trace),
-                    _ => Err(e),
-                }
-            }
-            Err(e) => Err(e),
-        }
+        )?;
+        let mut trace: Trace = serde_json::from_value(value)
+            .map_err(|e| format!("Unexpected trace response: {e}"))?;
+        trace.read_from = Some(read_from);
+        Ok(trace)
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+/// Where `get_trace` reads from, and how the inspector names it.
+fn trace_read_target(source: Option<&str>) -> Result<(String, String), String> {
+    match source.map(str::trim).filter(|s| !s.is_empty()) {
+        // "saved archive" keeps imported traces out of the live
+        // root-only warning (trace-browser.ts liveTraceRootOnly).
+        Some(s) if s.eq_ignore_ascii_case("archive") => {
+            let addr = loom_addr();
+            Ok((addr.clone(), format!("loom.db via connected Loom ({addr}), saved archive")))
+        }
+        Some(raw) => {
+            let addr = trace_index::trace_source_addr(raw)?;
+            Ok((addr.clone(), format!("Loom trace source ({addr})")))
+        }
+        None => {
+            let addr = loom_addr();
+            Ok((addr.clone(), format!("loom.db via connected Loom ({addr})")))
+        }
+    }
 }
 
 /// Get details of a single agent (GET /v1/agents/{agent_id}).
@@ -2777,9 +2767,6 @@ pub fn run() {
             let exp_store = ExperimentStore::load(exp_path)?;
             let int_path = intents_file_path(app.handle());
             let int_store = IntentStore::load(int_path)?;
-            // Start the trace database early; the first launch of a newly
-            // installed sidecar can be slow while Windows scans it.
-            trace_db::prewarm(app.handle().path().app_data_dir()?);
             // Attach to a running Loom backend, or start and supervise one.
             backend::start(app.handle().clone());
             let project_path = app.handle().path().app_data_dir()?.join("loom-ide/projects.json");
@@ -2854,12 +2841,6 @@ pub fn run() {
             feed_reader::feed_read_page,
             trajectory_reader::trajectory_read,
             trace_index::list_imported_traces,
-            trace_index::persist_imported_trace_archive,
-            trace_db::trace_db_status,
-            trace_db::trace_db_import,
-            trace_db::trace_db_verify,
-            trace_db::trace_db_stats,
-            trace_db::capture_live_trace,
             trace_index::imported_trace_overview,
             trace_index::imported_trace_project,
             loom_http::mcp_servers_list,

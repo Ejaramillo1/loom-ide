@@ -1389,6 +1389,8 @@ export interface ImportedTrace {
   session: string;
   has_error: boolean;
   referenced: boolean;
+  /** live, archive:<sha256> or phoenix:<sha256> (backend trace store). */
+  source?: string;
 }
 
 export interface TraceFacet { value: string; count: number }
@@ -1424,18 +1426,6 @@ export interface ImportedTraceQuery {
 
 export async function listImportedTraces(query: ImportedTraceQuery): Promise<ImportedTracePage> {
   return invokeCmd<ImportedTracePage>("list_imported_traces", { query });
-}
-
-/** Store a live trace (named by a chat reply) in the trace database so it
- *  survives Loom restarts and Loom's in-memory trace limit. Best-effort:
- *  errors are for diagnostics only. */
-export async function captureLiveTrace(traceId: string): Promise<unknown> {
-  return invokeCmd<unknown>("capture_live_trace", { traceId });
-}
-
-/** Copy an existing imported archive into installation-owned storage. */
-export async function persistImportedTraceArchive(sourceDir?: string): Promise<string> {
-  return invokeCmd<string>("persist_imported_trace_archive", { sourceDir: sourceDir || null });
 }
 
 /** Imported traces counted per recorded (project, agent, session); "" = not recorded. */

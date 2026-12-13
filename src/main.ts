@@ -125,7 +125,6 @@ import {
   deleteSession,
   resumeSession,
   getTrace,
-  captureLiveTrace,
   switchModel,
   listLoomBoards,
   createLoomBoard,
@@ -176,7 +175,7 @@ import { createKnowledgeGraph } from "./knowledge-graph-view";
 import { sessionCostTotal, sessionLabel } from "./session-conversation";
 import { installLocalProjects } from "./local-projects";
 import type { ImportedTrace } from "./api";
-import { getHawkRecordedSession, importedTraceOverview, importedTraceProject, listHawkRecordedSessions, listImportedTraces, lookupSessionLineage, persistImportedTraceArchive } from "./api";
+import { getHawkRecordedSession, importedTraceOverview, importedTraceProject, listHawkRecordedSessions, listImportedTraces, lookupSessionLineage } from "./api";
 
 let traceDialogGeneration = 0;
 let trajectoryView: ReturnType<typeof installTrajectoryView> | undefined;
@@ -188,7 +187,6 @@ const knowledgeGraph = createKnowledgeGraph({
   loadProject: (scope, offset) => importedTraceProject(scope, offset),
   listTraces: (query) => listImportedTraces(query),
   getTrace: (traceId, source) => getTrace(traceId, source || undefined),
-  persistArchive: (sourceDir) => persistImportedTraceArchive(sourceDir),
   loadHistory: (sessionId) => getSessionHistory(sessionId),
   loadHawkSessions: () => listHawkRecordedSessions(),
   loadHawkSession: (sessionId) => getHawkRecordedSession(sessionId),
@@ -6839,14 +6837,6 @@ function finishStream(
   renderChatControls();
   renderStatusPill();
 
-  // Keep the turn's trace beyond Loom's in-memory store (best-effort),
-  // the streamed counterpart of the unary path's captureLiveTrace call.
-  // The completion event already named the trace, so store it on every
-  // settled path — including a failed turn, whose trace is still a real
-  // recorded execution worth keeping. A trace ID present is the server's
-  // own statement that a trace exists; no ID means it recorded none.
-  if (st.traceId) void captureLiveTrace(st.traceId).catch(() => undefined);
-
   if (kind === "cancelled") {
     const note = document.createElement("p");
     note.className = "chat-stopped";
@@ -7077,8 +7067,6 @@ async function sendChatUnary(
       costSource: typeof reply.cost_usd === "number" ? "unary weave response" : undefined,
       traceId: reply.trace_id ?? null,
     });
-    // Keep the turn's trace beyond Loom's in-memory store (best-effort).
-    if (reply.trace_id) void captureLiveTrace(reply.trace_id).catch(() => undefined);
     // Refresh agent activity: the answering agent's counters just changed.
     await refreshAgents();
     // Adopt the session the server reports (it may have auto-created one)

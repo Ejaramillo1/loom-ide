@@ -571,8 +571,8 @@ it("captures the SSE completion event's trace_id into the run record and offers 
   );
   const traceBtn = state.msg.children.find((c: any) => c.className === "chat-trace");
   expect(traceBtn?.textContent).toBe("View trace ›");
-  // The completed streamed turn is kept beyond Loom's in-memory store.
-  expect(stubs.captureLiveTrace).toHaveBeenCalledWith("tr-first");
+  // The backend persists live spans itself: Desktop keeps no copy.
+  expect(stubs.captureLiveTrace).not.toHaveBeenCalled();
 });
 
 it("keeps the completion event's trace_id on a failed streamed turn", async () => {
@@ -591,8 +591,8 @@ it("keeps the completion event's trace_id on a failed streamed turn", async () =
     "run-1",
     expect.objectContaining({ status: "failed", partial: true, traceId: "tr-fail" }),
   );
-  // A failed turn's trace is still a real recorded execution: keep it too.
-  expect(stubs.captureLiveTrace).toHaveBeenCalledWith("tr-fail");
+  // The backend persists the failed turn's spans; Desktop keeps no copy.
+  expect(stubs.captureLiveTrace).not.toHaveBeenCalled();
 });
 
 it("leaves the run record's trace id null when the server records no trace", async () => {
@@ -614,7 +614,7 @@ it("leaves the run record's trace id null when the server records no trace", asy
     expect.objectContaining({ status: "succeeded", traceId: null }),
   );
   expect(state.msg.children.some((c: any) => c.className === "chat-trace")).toBe(false);
-  // No trace ID means the server recorded none: nothing is captured.
+  // Nothing is captured by Desktop in any case.
   expect(stubs.captureLiveTrace).not.toHaveBeenCalled();
 });
 

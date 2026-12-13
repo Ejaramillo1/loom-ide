@@ -21,7 +21,6 @@ export interface KnowledgeGraphDeps {
   loadProject(scope: GraphScope, offset: number): Promise<ImportedTraceOverview>;
   listTraces(query: ImportedTraceQuery): Promise<ImportedTracePage>;
   getTrace(traceId: string, source: string): Promise<Trace>;
-  persistArchive(sourceDir?: string): Promise<string>;
   /** A connected Loom session's message history; rejects when Loom cannot serve it. */
   loadHistory?(sessionId: string): Promise<HistoryMessage[]>;
   loadHawkSessions?(): Promise<string[]>;
@@ -192,7 +191,6 @@ export function createKnowledgeGraph(deps: KnowledgeGraphDeps) {
   let source = "";
   try { source = localStorage.getItem(TRACE_SOURCE_KEY) ?? ""; } catch { /* storage unavailable */ }
   let sourceDraft = source, sourceError = "", sourcesOpen = false;
-  let archiveSaving = false, archiveMessage = "", archiveDir = "";
   let host: HTMLElement | null = null, notes: KnowledgeNote[] = [], edges: KnowledgeEdge[] = [];
 
   function load(force = false) {
@@ -651,11 +649,11 @@ export function createKnowledgeGraph(deps: KnowledgeGraphDeps) {
     const wrap = el("div", "", "kg-meta");
     const p = el("p", "", "kg-status");
     const parts: string[] = [];
-    if (!loaded) parts.push("Loading sessions and the imported trace index…");
+    if (!loaded) parts.push("Loading sessions and the stored trace index…");
     else {
       parts.push(sessions ? `Connected Loom: ${plural(sessions.length, "session")}${sessionsError ? `; refresh failed: ${sessionsError}` : ""}` : `Connected Loom sessions unavailable: ${sessionsError}`);
       parts.push(overview
-        ? `Imported index (read-only): ${plural(overview.total_traces, "trace")} in ${plural(overview.group_total, "recorded group")}${overview.group_total > overview.groups.length ? `, ${overview.groups.length} shown` : ""}`
+        ? `Stored traces (loom.db): ${plural(overview.total_traces, "trace")} in ${plural(overview.group_total, "recorded group")}${overview.group_total > overview.groups.length ? `, ${overview.groups.length} shown` : ""}`
         : `Imported traces unavailable: ${overviewError.replace(/^TRACE_INDEX_MISSING: /, "")}`);
       parts.push("Loom sessions and history are snapshots; a running execution or live trace is not established by this view");
       if (lineageUnsupported) parts.push("Session lineage unavailable: the connected Loom has no lineage lookup");
@@ -675,32 +673,8 @@ export function createKnowledgeGraph(deps: KnowledgeGraphDeps) {
       try { source ? localStorage.setItem(TRACE_SOURCE_KEY, source) : localStorage.removeItem(TRACE_SOURCE_KEY); } catch { /* storage unavailable */ }
       draw();
     });
-    const archiveLabel = el("label", "Imported archive directory", "kg-archive-label");
-    const archiveInput = el("input");
-    archiveInput.value = archiveDir;
-    archiveInput.placeholder = "Default imported archive directory";
-    archiveInput.setAttribute("aria-label", "Imported archive directory");
-    archiveInput.addEventListener("input", () => { archiveDir = archiveInput.value; });
-    archiveLabel.append(archiveInput);
-    const save = btn(archiveSaving ? "Saving archive…" : "Save imported archive", () => {
-      if (archiveSaving) return;
-      archiveSaving = true; archiveMessage = ""; draw();
-      deps.persistArchive(archiveDir.trim() || undefined).then((message) => {
-        archiveMessage = message;
-        source = "archive"; sourceDraft = source; sourceError = "";
-        try { localStorage.setItem(TRACE_SOURCE_KEY, source); } catch { /* storage unavailable */ }
-        fanned = null; ++fanGen;
-        load(true);
-        if (path.length) void loadProject();
-      }, (error) => { archiveMessage = `Could not save archive: ${errText(error)}`; })
-        .finally(() => { archiveSaving = false; draw(); });
-    }, "btn ghost kg-archive-save");
-    save.disabled = archiveSaving;
-    save.title = "Copy the existing imported archive into app-owned storage without replacing an existing copy.";
-    const archiveStatus = el("p", archiveMessage || "Enter the directory containing the desired traces.jsonl, or leave blank for the default import. Existing archives are not replaced.", "kg-gateway-note");
-    archiveStatus.setAttribute("role", "status");
     const note = el("p", "Retained trajectory history needs the trajectory gateway; its status is under View → Executions.", "kg-gateway-note");
-    wrap.append(p, src, archiveLabel, save, archiveStatus, note); details.append(wrap);
+    wrap.append(p, src, note); details.append(wrap);
     return details;
   }
 
