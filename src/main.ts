@@ -27,6 +27,10 @@ import {
   getExperiments,
   getIntents,
   getLoomStatus,
+  getLoomBackendStatus,
+  restartLoomBackend,
+  connectWorkspace,
+  setWorkspaceLocalStorage,
   getServerConfig,
   getSession,
   getSessionHistory,
@@ -123,7 +127,6 @@ import {
   deleteSession,
   resumeSession,
   getTrace,
-  captureLiveTrace,
   switchModel,
   listLoomBoards,
   createLoomBoard,
@@ -163,6 +166,8 @@ import { activeIntentHeading, intentRelation, type IntentRelation } from "./inte
 import { layoutOrbit } from "./orbit-layout";
 import { inspectorEmptyText, showModelCatalog } from "./inspector-state";
 import { listen } from "@tauri-apps/api/event";
+import { collectLocalStorage, hydrate, installMirror } from "./workspace-sync";
+import { BACKEND_STATUS_EVENT, backendOfflinePill, backendOwnerNote, backendWantsRetry, type LoomBackendStatus } from "./backend-status";
 import { applyCodeTheme, createCodeEditor, languageForPath, setCodeLanguage, type CodeEditor } from "./monaco";
 import type { Trace } from "./api";
 import { classifySpanError, focusGraph, inspectSpan, projectSpans, type SpanTab } from "./execution-graph";
@@ -173,7 +178,7 @@ import { createKnowledgeGraph } from "./knowledge-graph-view";
 import { sessionCostTotal, sessionLabel } from "./session-conversation";
 import { installLocalProjects } from "./local-projects";
 import type { ImportedTrace } from "./api";
-import { getHawkRecordedSession, importedTraceOverview, importedTraceProject, listHawkRecordedSessions, listImportedTraces, lookupSessionLineage, persistImportedTraceArchive } from "./api";
+import { getHawkRecordedSession, importedTraceOverview, importedTraceProject, listHawkRecordedSessions, listImportedTraces, lookupSessionLineage } from "./api";
 
 let traceDialogGeneration = 0;
 let trajectoryView: ReturnType<typeof installTrajectoryView> | undefined;
@@ -185,7 +190,6 @@ const knowledgeGraph = createKnowledgeGraph({
   loadProject: (scope, offset) => importedTraceProject(scope, offset),
   listTraces: (query) => listImportedTraces(query),
   getTrace: (traceId, source) => getTrace(traceId, source || undefined),
-  persistArchive: (sourceDir) => persistImportedTraceArchive(sourceDir),
   loadHistory: (sessionId) => getSessionHistory(sessionId),
   loadHawkSessions: () => listHawkRecordedSessions(),
   loadHawkSession: (sessionId) => getHawkRecordedSession(sessionId),
@@ -289,6 +293,32 @@ let loomReconnecting = false;
 /** False until the first status probe resolves; the UI shows a neutral
     "Checking Loom…" state instead of flashing "offline" meanwhile. */
 let loomStatusKnown = false;
+// The supervised local backend (backend.rs): starting / ready / degraded /
+// stopped. Refines the pill's offline copy; null outside Tauri.
+let backendStatus: LoomBackendStatus | null = null;
+// Desktop's data (work, intents, experiments, projects, durable
+// localStorage) lives in the backend's loom.db; init connects first.
+let workspaceConnected = false;
+let workspaceError = "";
+let workspaceNotesError = "";
+
+/** Import the legacy local data once and load it from loom.db, before
+    anything reads it. localStorage stays as a cache the backend mirrors. */
+async function connectWorkspaceAtStartup(): Promise<void> {
+  const text = document.getElementById("loom-status-text");
+  if (text) text.textContent = "Loading your work from Loom…";
+  try {
+    const report = await connectWorkspace(collectLocalStorage(localStorage));
+    hydrate(localStorage, report.local_storage);
+    installMirror(localStorage, (key, value) => setWorkspaceLocalStorage(key, value));
+    workspaceConnected = true;
+    workspaceError = "";
+    if (report.notes_error) workspaceNotesError = report.notes_error;
+  } catch (err) {
+    workspaceError = err instanceof Error ? err.message : String(err);
+    console.error("Could not load your work from Loom:", workspaceError);
+  }
+}
 let attentionItems: AttentionItem[] = [];
 let sessions: Session[] = [];
 let selectedSessionId: string | null = null;
@@ -6833,14 +6863,6 @@ function finishStream(
   renderChatControls();
   renderStatusPill();
 
-  // Keep the turn's trace beyond Loom's in-memory store (best-effort),
-  // the streamed counterpart of the unary path's captureLiveTrace call.
-  // The completion event already named the trace, so store it on every
-  // settled path — including a failed turn, whose trace is still a real
-  // recorded execution worth keeping. A trace ID present is the server's
-  // own statement that a trace exists; no ID means it recorded none.
-  if (st.traceId) void captureLiveTrace(st.traceId).catch(() => undefined);
-
   if (kind === "cancelled") {
     const note = document.createElement("p");
     note.className = "chat-stopped";
@@ -7071,8 +7093,6 @@ async function sendChatUnary(
       costSource: typeof reply.cost_usd === "number" ? "unary weave response" : undefined,
       traceId: reply.trace_id ?? null,
     });
-    // Keep the turn's trace beyond Loom's in-memory store (best-effort).
-    if (reply.trace_id) void captureLiveTrace(reply.trace_id).catch(() => undefined);
     // Refresh agent activity: the answering agent's counters just changed.
     await refreshAgents();
     // Adopt the session the server reports (it may have auto-created one)
@@ -8915,13 +8935,31 @@ function currentLoomState(): SphereState {
     document.querySelector<HTMLInputElement>("#chat-text")?.value ?? "", sphereState === "completed");
 }
 
+/** A supervisor update: re-probe the gateway when the backend comes up or
+    goes away, so the pill and the views follow the backend's lifecycle. */
+function applyBackendStatus(next: LoomBackendStatus) {
+  const was = backendStatus?.phase;
+  backendStatus = next;
+  // Startup could not reach the backend: now that it is up, start over so
+  // every view loads from loom.db.
+  if (next.phase === "ready" && isTauri && !workspaceConnected && workspaceError) {
+    location.reload();
+    return;
+  }
+  if (next.phase !== was && (next.phase === "ready" || loomReachable)) {
+    void getLoomStatus().then((s) => setLoomReachable(s.online, s.detail));
+  }
+  renderStatusPill();
+}
+
 function renderStatusPill() {
   const pill = $("#loom-status");
   const text = $("#loom-status-text");
+  const backendPill = loomReachable ? null : backendOfflinePill(backendStatus);
   if (!loomStatusKnown) {
-    text.textContent = "Checking Loom…";
+    text.textContent = backendPill?.text ?? "Checking Loom…";
     pill.classList.remove("live");
-    pill.title = "Checking whether the Loom server answers on localhost:5006.";
+    pill.title = backendPill?.title ?? "Checking whether the Loom server answers on localhost:5006.";
   } else if (loomReconnecting) {
     text.textContent = "Reconnecting…";
     pill.classList.remove("live");
@@ -8948,12 +8986,18 @@ function renderStatusPill() {
     pill.classList.remove("live");
     pill.title =
       "Loom refused the connection (HTTP 401). The server requires auth: set LOOM_SERVER_TOKEN and restart the IDE.";
+  } else if (backendPill) {
+    text.textContent = backendPill.text;
+    pill.classList.remove("live");
+    pill.title = backendPill.title;
   } else {
     text.textContent = "Loom offline";
     pill.classList.remove("live");
     pill.title =
       "The Loom server is not reachable at localhost:5006. Start the server to connect.";
   }
+  const owner = loomReachable ? backendOwnerNote(backendStatus) : "";
+  if (owner) pill.title += ` ${owner}`;
   const state = currentLoomState();
   pill.title += ` ${CAPTIONS[state]}`;
   pill.dataset.state = state;
@@ -9157,6 +9201,7 @@ function initCodeEditor() {
 // ---------------------------------------------------------------------------
 
 async function init() {
+  if (isTauri) await connectWorkspaceAtStartup();
   loadLayers();
   installLocalProjects(document.getElementById("local-project-controls")!);
   applyLayerClasses();
@@ -9173,6 +9218,8 @@ async function init() {
   // Chat starts empty, with a short hint. A draft typed earlier is
   // restored, so closing the panel never loses an unsent message.
   showChatHint();
+  if (workspaceError) addChatError(`Your work could not be loaded from Loom, so changes will not be saved yet: ${workspaceError}`);
+  if (workspaceNotesError) addChatError(`Your existing Knowledge notes could not be imported into Loom (they are untouched on disk): ${workspaceNotesError}`);
   restoreChatDraft();
   renderStatusPill();
   $("#chat-text").addEventListener("input", saveChatDraft);
@@ -9208,6 +9255,10 @@ async function init() {
     await listen<StreamEnvelope<unknown>>("loom-skills", (event) => {
       handleSkillImportEvent(event.payload);
     });
+    await listen<LoomBackendStatus>(BACKEND_STATUS_EVENT, (event) => {
+      applyBackendStatus(event.payload);
+    });
+    void getLoomBackendStatus().then((s) => { if (s) applyBackendStatus(s); }).catch(() => {});
   }
   const stopBtn = $("#chat-stop") as HTMLButtonElement | null;
   if (stopBtn) stopBtn.addEventListener("click", () => {
@@ -9632,6 +9683,9 @@ async function init() {
 
   // The header pill is also the re-check control: click to probe again.
   $("#loom-status").addEventListener("click", () => {
+    if (backendWantsRetry(backendStatus)) {
+      void restartLoomBackend().then(applyBackendStatus).catch(() => {});
+    }
     void getLoomStatus().then((s) => setLoomReachable(s.online, s.detail));
   });
   $("#session-delete").addEventListener("click", () => { void deleteSelectedSession(); });

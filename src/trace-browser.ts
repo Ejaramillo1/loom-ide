@@ -79,11 +79,11 @@ export function linkSessions(sessions: Session[], recorded: TraceFacet[]): { ses
 }
 
 export function describeIndexError(message: string): { text: string; state: string } {
-  if (/needs the Tauri app/.test(message)) return { text: "Imported traces are read by the desktop app.", state: "desktop" };
-  if (/TRACE_INDEX_MISSING/.test(message)) {
-    return { text: "No imported traces on this machine. The list reads %LOCALAPPDATA%\\loom-trace-import\\traces.jsonl (or LOOM_TRACE_IMPORT_DIR).", state: "missing" };
+  if (/needs the Tauri app/.test(message)) return { text: "Stored traces are read by the desktop app.", state: "desktop" };
+  if (/Loom is unavailable|ECONNREFUSED/i.test(message)) {
+    return { text: "Stored traces live in the Loom backend's loom.db; it is not reachable yet.", state: "missing" };
   }
-  return { text: `Imported traces could not be read: ${message}`, state: "error" };
+  return { text: `Stored traces could not be read: ${message}`, state: "error" };
 }
 
 /**
@@ -300,7 +300,7 @@ export function installTraceBrowser(openTrace: (traceId: string, source: string,
 
   async function load() {
     const gen = ++generation;
-    if (!page) say("Indexing imported traces (read-only, first load reads the whole export)…", "loading");
+    if (!page) say("Loading stored traces from the Loom backend…", "loading");
     try {
       const next = await listImportedTraces({
         search: f.search, project: f.project, agent: f.agent, session: f.session,
@@ -308,7 +308,7 @@ export function installTraceBrowser(openTrace: (traceId: string, source: string,
       });
       if (gen !== generation) return;
       page = next;
-      say(`Imported traces · ${next.total_traces.toLocaleString()} traces, ${next.total_spans.toLocaleString()} spans from ${next.source_path} (read-only index) · ${readsFrom()}`
+      say(`Stored traces · ${next.total_traces.toLocaleString()} traces, ${next.total_spans.toLocaleString()} spans in ${next.source_path} · ${readsFrom()}`
         + (next.skipped_lines ? ` · ${next.skipped_lines.toLocaleString()} unreadable lines skipped` : ""));
       renderGroups();
       renderRows();
@@ -319,7 +319,7 @@ export function installTraceBrowser(openTrace: (traceId: string, source: string,
       page = null;
       rows.replaceChildren();
       empty.hidden = false;
-      empty.textContent = "No imported traces to list. You can still open a trace by ID.";
+      empty.textContent = "No stored traces to list. You can still open a trace by ID.";
     }
   }
 

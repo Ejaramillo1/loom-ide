@@ -4802,9 +4802,6 @@ button.trace-facet:hover { background: var(--surface2); }
 .kg-source input { font-size: 12px; padding: 3px 8px; width: 19ch; }
 .kg-source .btn { padding: 3px 10px; font-size: 12px; }
 .kg-source-error { color: var(--danger); }
-.kg-archive-label { display: flex; flex-direction: column; gap: 4px; }
-.kg-archive-label input { min-width: 0; width: 100%; }
-.kg-archive-save { align-self: flex-start; }
 .kg-gateway-note { margin: 0; font-size: 11px; color: var(--muted); }
 .kg-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .kg-search { flex: 1 1 220px; max-width: 340px; font-size: 13px; padding: 5px 10px; }
