@@ -647,7 +647,7 @@ pub(crate) fn start(app: AppHandle) {
     start_loop(crate::loom_addr());
 }
 
-fn start_loop(addr: String) {
+pub(crate) fn start_loop(addr: String) {
     if sup().started.swap(true, Ordering::SeqCst) {
         return;
     }

@@ -633,6 +633,139 @@ mod tests {
         assert_eq!(o.groups[1].count, 1);
     }
 
+    /// End to end through Desktop's own code against a real backend that
+    /// the supervisor starts (opt-in; reads the real loom.db):
+    ///   LOOM_SERVER_BIN=…/looms.exe LOOM_ADDR=127.0.0.1:5096 \
+    ///   cargo test --lib trace_index::tests::e2e -- --ignored --nocapture
+    /// Writes only: one chat turn (a live trace) and one UI state value in
+    /// scope "desktop.e2e-check", which it deletes again.
+    #[test]
+    #[ignore]
+    fn e2e_supervised_backend_traces_and_workspace() {
+        use crate::backend::{self, Phase};
+        use crate::workspace_api as api;
+        use std::time::Duration;
+        let addr = crate::loom_addr();
+        assert!(matches!(backend::probe(&addr), backend::Probe::Unreachable(_)), "{addr} is in use");
+        backend::start_loop(addr.clone());
+        let deadline = Instant::now() + Duration::from_secs(120);
+        loop {
+            let s = backend::loom_backend_status();
+            if s.phase == Phase::Ready { eprintln!("backend: {}", s.detail); break; }
+            assert!(Instant::now() < deadline && s.phase != Phase::Stopped, "backend not ready: {s:?}");
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        let result = std::panic::catch_unwind(|| {
+            let refs = reference_tokens();
+            eprintln!("reference tokens: {}", refs.len());
+            // Stats by source.
+            let stats = crate::loom_request("GET", "/v1/traces:stats", None).unwrap();
+            eprintln!("stats: {stats}");
+            let archive_source = stats["sources"].as_array().into_iter().flatten()
+                .filter_map(|s| s["source"].as_str()).find(|s| s.starts_with("archive:")).map(str::to_string);
+            // 1. List with facets: the Executions view's first page.
+            let started = Instant::now();
+            let (v, ms) = post("/v1/traces:query", list_request(TraceQuery::default(), &refs)).unwrap();
+            let page = page_from(v, ms).unwrap();
+            eprintln!("list: {} traces, {} spans, matched {}, referenced {}, {} ms (wall {} ms)",
+                page.total_traces, page.total_spans, page.matched, page.referenced_count, ms, started.elapsed().as_millis());
+            eprintln!("facets: {} projects, {} agents, {} sessions", page.projects.len(), page.agents.len(), page.sessions.len());
+            eprintln!("top projects: {:?}", page.projects.iter().take(5).map(|f| (&f.value, f.count)).collect::<Vec<_>>());
+            eprintln!("first page items: {}", page.items.len());
+            assert!(page.total_traces >= 286_598, "fewer traces than the archive");
+            assert_eq!(page.items.len(), DEFAULT_PAGE);
+            assert!(page.agents.len() <= 25 && page.sessions.len() <= 500);
+            for t in page.items.iter().take(5) {
+                eprintln!("  {} {:?} spans={} project={:?} agent={:?} ref={} src={}", t.trace_id, t.root_name, t.span_count, t.project, t.agent, t.referenced, t.source);
+            }
+            // Order: referenced first, rarer project, more spans, newest, id.
+            let freq: std::collections::HashMap<&str, usize> = page.projects.iter().map(|f| (f.value.as_str(), f.count)).collect();
+            let key = |t: &ImportedTrace| (!t.referenced, freq.get(t.project.as_str()).copied().unwrap_or(0), std::cmp::Reverse(t.span_count), std::cmp::Reverse(t.start_us), t.trace_id.clone());
+            let bad = page.items.windows(2).filter(|w| key(&w[0]) > key(&w[1])).count();
+            eprintln!("order violations on page 1: {bad}");
+            assert_eq!(bad, 0, "page 1 is not in the archive index order");
+            // Facet filter agrees with its count.
+            let f = &page.projects[0];
+            let q = TraceQuery { project: Some(f.value.clone()), ..Default::default() };
+            let (v, ms) = post("/v1/traces:query", list_request(q, &refs)).unwrap();
+            let scoped = page_from(v, ms).unwrap();
+            eprintln!("project {:?}: facet {} matched {}", f.value, f.count, scoped.matched);
+            assert_eq!(scoped.matched, f.count);
+            // 1b. Overview and drill-down.
+            let (v, ms) = post("/v1/traces:overview", overview_request(None, None, None, 0, MAX_OVERVIEW_GROUPS, &refs)).unwrap();
+            let o = overview_from(v, ms).unwrap();
+            eprintln!("overview: {} traces, {} groups ({} shown), {} ms", o.total_traces, o.group_total, o.groups.len(), ms);
+            assert_eq!(o.total_traces, page.total_traces);
+            let g = &o.groups[0];
+            eprintln!("first group: {g:?}");
+            let (v, ms) = post("/v1/traces:overview", overview_request(Some(g.project.clone()), None, None, 0, 100, &refs)).unwrap();
+            let d = overview_from(v, ms).unwrap();
+            eprintln!("drill-down {:?}: {} traces in {} groups", g.project, d.total_traces, d.group_total);
+            assert_eq!(d.total_traces, freq.get(g.project.as_str()).copied().unwrap_or(d.total_traces));
+            // 2a. Open an archive trace by ID through get_trace's target.
+            let mut body = list_request(TraceQuery { limit: Some(1), ..Default::default() }, &[]);
+            if let Some(src) = &archive_source { body["source"] = serde_json::json!(src); }
+            let (v, ms) = post("/v1/traces:query", body).unwrap();
+            let one = page_from(v, ms).unwrap();
+            let t = &one.items[0];
+            let (taddr, label) = crate::trace_read_target(Some("archive")).unwrap();
+            let tv = crate::loom_request_at(&taddr, "GET", &format!("/v1/traces/{}", crate::percent_encode(&t.trace_id)), None, &[]).unwrap();
+            let trace: crate::Trace = serde_json::from_value(tv).unwrap();
+            eprintln!("archive trace {} ({}): {} spans (summary {}) via {label}", t.trace_id, t.source, trace.spans.len(), t.span_count);
+            assert_eq!(trace.spans.len() as u32, t.span_count);
+            // 2b. A live trace: one chat turn, then open it by ID.
+            let body = serde_json::Value::Object(crate::weave_unary_body("Reply with the single word OK.", None, None, None, Some(1), Some(120), None)).to_string();
+            match crate::loom_request_with_headers("POST", "/v1/weave", Some(body), &[("X-Loom-Slot-Origin", "interactive")]) {
+                Err(e) => eprintln!("live trace: weave failed: {e}"),
+                Ok(reply) => {
+                    let id = reply.get("traceId").or_else(|| reply.get("trace_id")).and_then(|v| v.as_str()).unwrap_or("").to_string();
+                    eprintln!("live trace: weave answered, trace id {id:?}");
+                    assert!(!id.is_empty(), "weave reply has no trace id: {reply}");
+                    let (laddr, llabel) = crate::trace_read_target(None).unwrap();
+                    let lv = crate::loom_request_at(&laddr, "GET", &format!("/v1/traces/{}", crate::percent_encode(&id)), None, &[]).unwrap();
+                    let live: crate::Trace = serde_json::from_value(lv).unwrap();
+                    eprintln!("live trace {id}: {} spans via {llabel}", live.spans.len());
+                    assert!(!live.spans.is_empty());
+                    let mut listed = 0;
+                    for _ in 0..20 {
+                        let q = TraceQuery { trace_id: Some(id.clone()), ..Default::default() };
+                        let (v, ms) = post("/v1/traces:query", list_request(q, &[])).unwrap();
+                        listed = page_from(v, ms).unwrap().matched;
+                        if listed == 1 { break; }
+                        std::thread::sleep(Duration::from_millis(500));
+                    }
+                    eprintln!("live trace listed by the store: {listed}");
+                    assert_eq!(listed, 1, "the backend did not persist the live trace");
+                }
+            }
+            // Workspace and notes: read what the import stored.
+            for kind in [api::KIND_PROJECT, api::KIND_INTENT, api::KIND_WORK_ITEM, api::KIND_EXPERIMENT] {
+                eprintln!("records {kind}: {}", api::list_records(kind).unwrap().len());
+            }
+            let ls = api::list_ui(api::SCOPE_LOCAL_STORAGE).unwrap();
+            let mut keys: Vec<_> = ls.keys().cloned().collect();
+            keys.sort();
+            eprintln!("localStorage keys in loom.db: {keys:?}");
+            eprintln!("vault notes: {}", api::list_notes(api::VAULT_PROJECT).unwrap().len());
+            // A key with ':' round-trips through the PUT/DELETE path.
+            let scope = "desktop.e2e-check";
+            api::put_ui(scope, "loom-ide-tauri:probe", &serde_json::json!("x")).unwrap();
+            let stored: Vec<String> = api::list_ui(scope).unwrap().into_keys().collect();
+            api::delete_ui(scope, "loom-ide-tauri:probe").unwrap();
+            let after = api::list_ui(scope).unwrap().len();
+            eprintln!("colon key stored as {stored:?}; after delete {after}");
+            assert_eq!(stored, ["loom-ide-tauri:probe"]);
+            assert_eq!(after, 0);
+        });
+        backend::shutdown();
+        let s = backend::loom_backend_status();
+        eprintln!("after shutdown: {:?} {:?}", s.phase, s.owner);
+        assert_eq!(s.phase, Phase::Stopped);
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(matches!(backend::probe(&addr), backend::Probe::Unreachable(_)));
+        if let Err(e) = result { std::panic::resume_unwind(e); }
+    }
+
     #[test]
     fn malformed_int_is_an_error_not_a_zero() {
         assert!(page_from(json!({ "totalTraces": "lots" }), 0).is_err());
