@@ -459,12 +459,116 @@ pub(crate) fn probe(addr: &str) -> Probe {
 }
 
 // ---------------------------------------------------------------------------
+// Crash containment (Windows Job Object)
+// ---------------------------------------------------------------------------
+
+/// On Windows a managed backend runs in a Job Object with
+/// `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`. Desktop holds the only handle to
+/// it, so when Desktop exits for any reason (crash, Task Manager, power
+/// button logout) Windows closes the handle and ends the backend and every
+/// process it started. Only children Desktop spawns are ever assigned: an
+/// attached (external) backend is never in the job and is never touched.
+#[cfg(windows)]
+pub(crate) mod job {
+    use std::os::windows::io::AsRawHandle;
+    use std::process::Child;
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+        SetInformationJobObject, TerminateJobObject,
+    };
+
+    pub(crate) struct Job(HANDLE);
+    // The handle is an opaque kernel reference, safe to use from any thread.
+    unsafe impl Send for Job {}
+    unsafe impl Sync for Job {}
+
+    impl Job {
+        pub(crate) fn new() -> Result<Job, String> {
+            // SAFETY: plain Win32 calls on a handle this struct owns.
+            unsafe {
+                let h = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+                if h.is_null() {
+                    return Err(format!("CreateJobObjectW: {}", std::io::Error::last_os_error()));
+                }
+                let job = Job(h);
+                let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+                info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+                let ok = SetInformationJobObject(
+                    h,
+                    JobObjectExtendedLimitInformation,
+                    &info as *const _ as *const core::ffi::c_void,
+                    std::mem::size_of_val(&info) as u32,
+                );
+                if ok == 0 {
+                    return Err(format!("SetInformationJobObject: {}", std::io::Error::last_os_error()));
+                }
+                Ok(job)
+            }
+        }
+
+        pub(crate) fn assign(&self, child: &Child) -> Result<(), String> {
+            // SAFETY: the child's handle is valid while `child` is borrowed.
+            let ok = unsafe { AssignProcessToJobObject(self.0, child.as_raw_handle() as HANDLE) };
+            if ok == 0 {
+                return Err(format!("AssignProcessToJobObject: {}", std::io::Error::last_os_error()));
+            }
+            Ok(())
+        }
+
+        /// End every process in the job (the backend and its descendants).
+        pub(crate) fn terminate(&self) {
+            // SAFETY: valid owned handle.
+            unsafe { TerminateJobObject(self.0, 1) };
+        }
+    }
+
+    impl Drop for Job {
+        fn drop(&mut self) {
+            // SAFETY: closes the handle this struct owns; with
+            // KILL_ON_JOB_CLOSE this ends every process still in the job.
+            unsafe { CloseHandle(self.0) };
+        }
+    }
+
+    /// Desktop's one job, created on first use and never closed before the
+    /// process ends: its lifetime *is* Desktop's lifetime.
+    pub(crate) fn desktop() -> Option<&'static Job> {
+        static JOB: std::sync::OnceLock<Option<Job>> = std::sync::OnceLock::new();
+        JOB.get_or_init(|| match Job::new() {
+            Ok(j) => Some(j),
+            Err(e) => {
+                log::warn!("loom backend: no crash containment: {e}");
+                None
+            }
+        })
+        .as_ref()
+    }
+
+    /// Put a just-spawned managed child into Desktop's job.
+    pub(crate) fn contain(child: &Child) -> bool {
+        match desktop().map(|j| j.assign(child)) {
+            Some(Ok(())) => true,
+            Some(Err(e)) => {
+                log::warn!("loom backend: pid {} not contained: {e}", child.id());
+                false
+            }
+            None => false,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Supervisor (runtime)
 // ---------------------------------------------------------------------------
 
 struct Managed {
     child: Child,
     tail: Arc<Mutex<VecDeque<String>>>,
+    /// In Desktop's Job Object (Windows): dies with Desktop.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    contained: bool,
 }
 
 struct Supervisor {
@@ -751,6 +855,11 @@ fn spawn_child(binary: &Path, addr: &str) -> Result<Managed, String> {
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("Cannot start {}: {e}", binary.display()))?;
+    // Before anything else: a Desktop crash from here on takes it down.
+    #[cfg(windows)]
+    let contained = job::contain(&child);
+    #[cfg(not(windows))]
+    let contained = false;
     let tail = Arc::new(Mutex::new(VecDeque::new()));
     if let Some(out) = child.stdout.take() {
         drain(out, tail.clone());
@@ -758,7 +867,7 @@ fn spawn_child(binary: &Path, addr: &str) -> Result<Managed, String> {
     if let Some(err) = child.stderr.take() {
         drain(err, tail.clone());
     }
-    Ok(Managed { child, tail })
+    Ok(Managed { child, tail, contained })
 }
 
 /// Keep the last lines of the child's output (for the error message) and
@@ -795,6 +904,14 @@ fn stop_child() {
                     return;
                 }
                 std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+        // Windows: end the whole job, so tools the backend started go too.
+        // Only Desktop-spawned children are ever in it.
+        #[cfg(windows)]
+        if m.contained {
+            if let Some(j) = job::desktop() {
+                j.terminate();
             }
         }
         let _ = m.child.kill();
@@ -1122,6 +1239,124 @@ mod tests {
         assert!(sup().child.lock().unwrap().is_none());
         std::thread::sleep(Duration::from_millis(500));
         assert!(matches!(probe(&addr), Probe::Unreachable(_)), "pid {pid} still answers");
+    }
+
+    // --- crash containment (Windows) ---
+
+    /// A long-lived stand-in process (no backend, no install): `ping` waits
+    /// about a minute and touches nothing.
+    #[cfg(windows)]
+    fn sleeper() -> Child {
+        Command::new("ping")
+            .args(["-n", "60", "127.0.0.1"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap()
+    }
+
+    #[cfg(windows)]
+    fn alive(pid: u32) -> bool {
+        let out = Command::new("tasklist")
+            .args(["/FI", &format!("PID eq {pid}"), "/NH", "/FO", "CSV"])
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).contains(&format!("\"{pid}\""))
+    }
+
+    #[cfg(windows)]
+    fn wait_gone(pid: u32) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            if !alive(pid) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        false
+    }
+
+    /// Closing the job's last handle — what Windows does when Desktop dies —
+    /// ends the contained child and leaves an independent process alone.
+    #[cfg(windows)]
+    #[test]
+    fn job_close_kills_contained_child_only() {
+        let job = job::Job::new().unwrap();
+        let mut contained = sleeper();
+        job.assign(&contained).unwrap();
+        let mut independent = sleeper();
+        drop(job);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while contained.try_wait().unwrap().is_none() {
+            assert!(Instant::now() < deadline, "contained child survived job close");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(independent.try_wait().unwrap().is_none(), "independent process was killed");
+        let _ = independent.kill();
+        let _ = independent.wait();
+    }
+
+    /// Stopping the managed backend ends the job's processes only.
+    #[cfg(windows)]
+    #[test]
+    fn job_terminate_spares_independent_processes() {
+        let job = job::Job::new().unwrap();
+        let mut contained = sleeper();
+        job.assign(&contained).unwrap();
+        let mut independent = sleeper();
+        job.terminate();
+        let _ = contained.wait();
+        assert!(independent.try_wait().unwrap().is_none(), "independent process was killed");
+        let _ = independent.kill();
+        let _ = independent.wait();
+    }
+
+    /// Stand-in "Desktop" for the crash test below: contains a child the way
+    /// `spawn_child` does, reports its pid, then waits to be killed.
+    #[cfg(windows)]
+    #[test]
+    #[ignore]
+    fn crash_helper_desktop() {
+        if std::env::var_os("LOOM_JOB_CRASH_HELPER").is_none() {
+            return;
+        }
+        let child = sleeper();
+        assert!(job::contain(&child));
+        println!("CONTAINED_PID={}", child.id());
+        use std::io::Write;
+        std::io::stdout().flush().unwrap();
+        std::thread::sleep(Duration::from_secs(120));
+    }
+
+    /// The crash path end to end: a separate "Desktop" process contains a
+    /// child through `job::contain`, then is killed outright (no shutdown
+    /// hook runs). Windows must end the contained child, and a process
+    /// started independently — like an external backend — must survive.
+    #[cfg(windows)]
+    #[test]
+    fn desktop_crash_takes_managed_child_but_not_independent_one() {
+        let mut independent = sleeper();
+        let mut desktop = Command::new(std::env::current_exe().unwrap())
+            .args(["backend::tests::crash_helper_desktop", "--exact", "--ignored", "--nocapture", "--test-threads=1"])
+            .env("LOOM_JOB_CRASH_HELPER", "1")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let out = desktop.stdout.take().unwrap();
+        let pid: u32 = BufReader::new(out)
+            .lines()
+            .map_while(Result::ok)
+            // libtest prints "test … " on the same line first.
+            .find_map(|l| l.split_once("CONTAINED_PID=").and_then(|(_, p)| p.trim().parse().ok()))
+            .expect("helper reported no pid");
+        assert!(alive(pid), "contained child not running before the crash");
+        desktop.kill().unwrap(); // TerminateProcess: a crash, not a shutdown
+        let _ = desktop.wait();
+        assert!(wait_gone(pid), "contained child {pid} outlived the crashed Desktop");
+        assert!(independent.try_wait().unwrap().is_none(), "independent process was killed");
+        let _ = independent.kill();
+        let _ = independent.wait();
     }
 
     #[test]

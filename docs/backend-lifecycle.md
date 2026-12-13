@@ -75,14 +75,35 @@ is drained, and the last lines are kept for error messages.
 On app exit (`RunEvent::Exit`), Desktop stops the backend **only if it
 started it**. An attached backend keeps running. On Unix, Desktop sends
 SIGTERM first and kills the backend after 5 s. On Windows, Desktop terminates
-the process, and SQLite's WAL keeps the database consistent. If Desktop itself
-crashes, the child process keeps running. The next launch finds it healthy and
-attaches to it, as `external`.
+the backend's Job Object (the backend and any tools it started), and SQLite's
+WAL keeps the database consistent.
+
+## Crash recovery (Windows)
+
+Desktop puts each backend it starts, right after spawning it, into a Job
+Object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`. Desktop holds the only
+handle to the job. If Desktop exits in any way, including a crash, Task
+Manager or a forced logoff, Windows closes that handle and ends the backend
+and everything it started. No orphaned `looms` is left holding the port or
+`loom.db`, and the next launch starts a fresh one.
+
+Only children Desktop spawns join the job. A backend Desktop attached to was
+started by someone else, is never in the job, and survives both a Desktop
+crash and a normal exit. If the job can't be created or assigned, Desktop
+logs a warning and runs the backend uncontained, as before.
 
 ## Testing
 
 - Unit tests (`cargo test --lib backend::`) cover binary resolution, address
   resolution, the attach-or-start decision, state transitions and backoff.
+- On Windows, three tests cover crash containment using `ping` as a stand-in
+  process:
+  - Closing the job ends only the contained process.
+  - Terminating the job spares an independent process.
+  - `desktop_crash_takes_managed_child_but_not_independent_one` runs a
+    separate "Desktop" process that contains a child through `job::contain`,
+    kills that Desktop outright, and checks that the contained child is gone
+    while an independently started process is still running.
 - To test end to end against a real `looms`, run this (it is opt-in, because
   it runs a real backend against the real data directory):
 
