@@ -6,6 +6,7 @@
 // server is not reachable, the calls fail and the UI says so.
 
 import { invoke } from "@tauri-apps/api/core";
+import type { LoomBackendStatus } from "./backend-status";
 import type { FeedPage } from "./feed";
 
 /// The four autonomy levels, least to most permissive. Mirrors the backend.
@@ -985,6 +986,15 @@ export async function getLoomStatus(): Promise<LoomStatus> {
   }
   return invoke<LoomStatus>("get_loom_status");
 }
+
+/** The supervised local backend (Tauri only; null in the browser preview). */
+export async function getLoomBackendStatus(): Promise<LoomBackendStatus | null> {
+  if (!IN_TAURI) return null;
+  return invoke<LoomBackendStatus>("loom_backend_status");
+}
+
+/** Ask the supervisor to retry starting the local backend. */
+export const restartLoomBackend = () => invokeCmd<LoomBackendStatus>("loom_backend_restart");
 
 async function loomRequest(path: string, body?: object, timeoutMs?: number): Promise<any> {
   const response = await fetch(`/api/loom${path}`, {

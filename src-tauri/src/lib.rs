@@ -22,6 +22,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Manager, State};
 
+mod backend;
 mod experiment;
 mod feed_reader;
 mod hawk;
@@ -1678,14 +1679,16 @@ fn parse_content_length(head: &str) -> Option<usize> {
 /// The one retry in `loom_request_at` is not a redirect either: it re-issues
 /// the same GET to the same address, and only after a connection-level
 /// failure (refused/timed out) that produced no response at all.
-/// The Loom server address: `LOOM_ADDR` overrides the localhost default
-/// (§2.2.4 — configurable without recompiling).
+/// The Loom server address: `LOOM_ADDR` overrides it (§2.2.4 — configurable
+/// without recompiling); otherwise it comes from the backend's own settings
+/// (`LOOM_SERVER_HOST`/`LOOM_SERVER_HTTP_PORT`, then `looms.yaml`), falling
+/// back to 127.0.0.1:5006. See `backend::resolve_addr`.
 pub(crate) fn loom_addr() -> String {
     std::env::var("LOOM_ADDR")
         .ok()
         .map(|v| v.trim().to_string())
         .filter(|v| !v.is_empty())
-        .unwrap_or_else(|| "127.0.0.1:5006".to_string())
+        .unwrap_or_else(backend::configured_addr)
 }
 
 /// The bearer token sent on the main Loom connection when the server runs
@@ -2777,6 +2780,8 @@ pub fn run() {
             // Start the trace database early; the first launch of a newly
             // installed sidecar can be slow while Windows scans it.
             trace_db::prewarm(app.handle().path().app_data_dir()?);
+            // Attach to a running Loom backend, or start and supervise one.
+            backend::start(app.handle().clone());
             let project_path = app.handle().path().app_data_dir()?.join("loom-ide/projects.json");
             let project_store = project::ProjectStore::load(project_path)?;
             let workspace_settings = workspace_settings_path(app.handle())?;
@@ -2833,6 +2838,8 @@ pub fn run() {
             delete_intent,
             get_attention,
             get_loom_status,
+            backend::loom_backend_status,
+            backend::loom_backend_restart,
             hawk::hawk_recorded_sessions,
             hawk::hawk_recorded_session,
             ask_loom,
@@ -2960,8 +2967,14 @@ pub fn run() {
             read_file,
             write_file
         ])
-        .run(tauri::generate_context!())
-        .expect("error while building tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application")
+        .run(|_app, event| {
+            // Stop the backend only if Desktop started it.
+            if let tauri::RunEvent::Exit = event {
+                backend::shutdown();
+            }
+        });
 }
 
 #[cfg(test)]

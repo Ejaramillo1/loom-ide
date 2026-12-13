@@ -27,6 +27,8 @@ import {
   getExperiments,
   getIntents,
   getLoomStatus,
+  getLoomBackendStatus,
+  restartLoomBackend,
   getServerConfig,
   getSession,
   getSessionHistory,
@@ -163,6 +165,7 @@ import { activeIntentHeading, intentRelation, type IntentRelation } from "./inte
 import { layoutOrbit } from "./orbit-layout";
 import { inspectorEmptyText, showModelCatalog } from "./inspector-state";
 import { listen } from "@tauri-apps/api/event";
+import { BACKEND_STATUS_EVENT, backendOfflinePill, backendOwnerNote, backendWantsRetry, type LoomBackendStatus } from "./backend-status";
 import { applyCodeTheme, createCodeEditor, languageForPath, setCodeLanguage, type CodeEditor } from "./monaco";
 import type { Trace } from "./api";
 import { classifySpanError, focusGraph, inspectSpan, projectSpans, type SpanTab } from "./execution-graph";
@@ -289,6 +292,9 @@ let loomReconnecting = false;
 /** False until the first status probe resolves; the UI shows a neutral
     "Checking Loom…" state instead of flashing "offline" meanwhile. */
 let loomStatusKnown = false;
+// The supervised local backend (backend.rs): starting / ready / degraded /
+// stopped. Refines the pill's offline copy; null outside Tauri.
+let backendStatus: LoomBackendStatus | null = null;
 let attentionItems: AttentionItem[] = [];
 let sessions: Session[] = [];
 let selectedSessionId: string | null = null;
@@ -8915,13 +8921,25 @@ function currentLoomState(): SphereState {
     document.querySelector<HTMLInputElement>("#chat-text")?.value ?? "", sphereState === "completed");
 }
 
+/** A supervisor update: re-probe the gateway when the backend comes up or
+    goes away, so the pill and the views follow the backend's lifecycle. */
+function applyBackendStatus(next: LoomBackendStatus) {
+  const was = backendStatus?.phase;
+  backendStatus = next;
+  if (next.phase !== was && (next.phase === "ready" || loomReachable)) {
+    void getLoomStatus().then((s) => setLoomReachable(s.online, s.detail));
+  }
+  renderStatusPill();
+}
+
 function renderStatusPill() {
   const pill = $("#loom-status");
   const text = $("#loom-status-text");
+  const backendPill = loomReachable ? null : backendOfflinePill(backendStatus);
   if (!loomStatusKnown) {
-    text.textContent = "Checking Loom…";
+    text.textContent = backendPill?.text ?? "Checking Loom…";
     pill.classList.remove("live");
-    pill.title = "Checking whether the Loom server answers on localhost:5006.";
+    pill.title = backendPill?.title ?? "Checking whether the Loom server answers on localhost:5006.";
   } else if (loomReconnecting) {
     text.textContent = "Reconnecting…";
     pill.classList.remove("live");
@@ -8948,12 +8966,18 @@ function renderStatusPill() {
     pill.classList.remove("live");
     pill.title =
       "Loom refused the connection (HTTP 401). The server requires auth: set LOOM_SERVER_TOKEN and restart the IDE.";
+  } else if (backendPill) {
+    text.textContent = backendPill.text;
+    pill.classList.remove("live");
+    pill.title = backendPill.title;
   } else {
     text.textContent = "Loom offline";
     pill.classList.remove("live");
     pill.title =
       "The Loom server is not reachable at localhost:5006. Start the server to connect.";
   }
+  const owner = loomReachable ? backendOwnerNote(backendStatus) : "";
+  if (owner) pill.title += ` ${owner}`;
   const state = currentLoomState();
   pill.title += ` ${CAPTIONS[state]}`;
   pill.dataset.state = state;
@@ -9208,6 +9232,10 @@ async function init() {
     await listen<StreamEnvelope<unknown>>("loom-skills", (event) => {
       handleSkillImportEvent(event.payload);
     });
+    await listen<LoomBackendStatus>(BACKEND_STATUS_EVENT, (event) => {
+      applyBackendStatus(event.payload);
+    });
+    void getLoomBackendStatus().then((s) => { if (s) applyBackendStatus(s); }).catch(() => {});
   }
   const stopBtn = $("#chat-stop") as HTMLButtonElement | null;
   if (stopBtn) stopBtn.addEventListener("click", () => {
@@ -9632,6 +9660,9 @@ async function init() {
 
   // The header pill is also the re-check control: click to probe again.
   $("#loom-status").addEventListener("click", () => {
+    if (backendWantsRetry(backendStatus)) {
+      void restartLoomBackend().then(applyBackendStatus).catch(() => {});
+    }
     void getLoomStatus().then((s) => setLoomReachable(s.online, s.detail));
   });
   $("#session-delete").addEventListener("click", () => { void deleteSelectedSession(); });
