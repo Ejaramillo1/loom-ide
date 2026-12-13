@@ -18,9 +18,22 @@ struct Settings {
 pub struct WorkspaceStore {
     settings_path: PathBuf,
     root: PathBuf,
+    mode: Mode,
+}
+
+/// Where the chosen folder is remembered: workspace.json (tests and older
+/// data), the backend's UI state (scope "workspace", key "root"), or not
+/// yet (pending connect, see workspace_api).
+#[derive(Debug, PartialEq)]
+enum Mode {
+    #[cfg_attr(not(test), allow(dead_code))] // file mode: tests and legacy data
+    File,
+    Pending,
+    Remote,
 }
 
 impl WorkspaceStore {
+    #[cfg_attr(not(test), allow(dead_code))] // file mode: tests and legacy data
     pub fn load(settings_path: PathBuf, default_root: PathBuf) -> Result<Self, String> {
         let root = match fs::read_to_string(&settings_path) {
             Ok(text) => {
@@ -43,11 +56,39 @@ impl WorkspaceStore {
         let store = Self {
             settings_path,
             root,
+            mode: Mode::File,
         };
         if !store.settings_path.exists() {
             store.save(&store.root)?;
         }
         Ok(store)
+    }
+
+    /// A store with no folder until `connect`.
+    pub fn pending() -> Self {
+        Self { settings_path: PathBuf::new(), root: PathBuf::new(), mode: Mode::Pending }
+    }
+
+    /// Read the folder from the backend (else create and remember the
+    /// default one) and remember changes there from now on.
+    pub fn connect(&mut self, default_root: PathBuf) -> Result<(), String> {
+        use crate::workspace_api as api;
+        let saved = api::list_ui(api::SCOPE_WORKSPACE)?
+            .remove("root")
+            .and_then(|v| v.as_str().map(PathBuf::from))
+            .filter(|p| p.is_absolute());
+        self.mode = Mode::Remote;
+        match saved {
+            Some(root) => self.root = root,
+            None => {
+                fs::create_dir_all(&default_root)
+                    .map_err(|e| format!("Could not create the Loom folder: {e}"))?;
+                let root = default_root.canonicalize().map_err(|e| e.to_string())?;
+                self.save(&root)?;
+                self.root = root;
+            }
+        }
+        Ok(())
     }
 
     pub fn root(&self) -> &Path {
@@ -84,6 +125,18 @@ impl WorkspaceStore {
     }
 
     fn save(&self, root: &Path) -> Result<(), String> {
+        match self.mode {
+            Mode::Pending => return Err(crate::workspace_api::NOT_CONNECTED.into()),
+            Mode::Remote => {
+                use crate::workspace_api as api;
+                return api::put_ui(
+                    api::SCOPE_WORKSPACE,
+                    "root",
+                    &serde_json::Value::String(root.display().to_string()),
+                );
+            }
+            Mode::File => {}
+        }
         if let Some(parent) = self.settings_path.parent() {
             fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }

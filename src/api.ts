@@ -1515,6 +1515,18 @@ export const restoreKnowledge = (id: string, original: string, revision: string)
 export const exportKnowledgeCanvas = () => vaultInvoke<string>("knowledge_export_canvas");
 export const syncKnowledge = () => vaultInvoke<number>("knowledge_sync_from_loom");
 export const knowledgeSignature = () => vaultInvoke<VaultSignature>("knowledge_signature");
+export interface WorkspaceConnectReport {
+  already_imported: boolean;
+  counts: Record<string, number> | null;
+  /** Durable localStorage values held by the backend. */
+  local_storage: Record<string, string>;
+}
+/** Import Desktop's legacy data once and load every store from loom.db. */
+export const connectWorkspace = (localStorage: Record<string, string>) =>
+  invokeCmd<WorkspaceConnectReport>("workspace_connect", { localStorage });
+/** Mirror one durable localStorage write (null removes the key). */
+export const setWorkspaceLocalStorage = (key: string, value: string | null) =>
+  invokeCmd<void>("workspace_local_storage_set", { key, value });
 export const saveCanvasLayout = (positions: { id: string; x: number; y: number }[]) =>
   vaultInvoke<void>("knowledge_canvas_layout_save", { positions });
 export const loadCanvasLayout = () =>

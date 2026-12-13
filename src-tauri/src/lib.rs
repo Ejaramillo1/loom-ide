@@ -17,10 +17,12 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::TcpStream;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(test)]
+use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
-use tauri::{AppHandle, Manager, State};
+use tauri::{Manager, State};
 
 mod backend;
 mod experiment;
@@ -39,6 +41,7 @@ mod project;
 mod spatial;
 mod store;
 mod workspace;
+mod workspace_api;
 
 use store::{
     AcceptanceCriterion, AttentionItem, Intent, IntentStore, WorkItem, WorkStore, autonomy_rank,
@@ -123,38 +126,41 @@ fn percent_encode_query(s: &str) -> String {
     percent_encode(s)
 }
 
-fn workspace_settings_path(app: &AppHandle) -> Result<PathBuf, String> {
-    app.path()
-        .app_data_dir()
-        .map(|path| path.join("loom-ide/workspace.json"))
-        .map_err(|e| format!("Could not locate workspace settings: {e}"))
-}
-
-/// Where work items live on disk: <app-data>/loom-ide/work.json
-fn work_file_path(app: &AppHandle) -> std::path::PathBuf {
-    app.path()
-        .app_data_dir()
-        .unwrap_or_else(|_| std::path::PathBuf::from("."))
-        .join("loom-ide")
-        .join("work.json")
-}
-
-/// Where experiments live on disk: <app-data>/loom-ide/experiments.json
-fn experiments_file_path(app: &AppHandle) -> std::path::PathBuf {
-    app.path()
-        .app_data_dir()
-        .unwrap_or_else(|_| std::path::PathBuf::from("."))
-        .join("loom-ide")
-        .join("experiments.json")
-}
-
-/// Where intents live on disk: <app-data>/loom-ide/intents.json
-fn intents_file_path(app: &AppHandle) -> std::path::PathBuf {
-    app.path()
-        .app_data_dir()
-        .unwrap_or_else(|_| std::path::PathBuf::from("."))
-        .join("loom-ide")
-        .join("intents.json")
+/// Load every store from the backend's loom.db and switch them to write
+/// through (workspace_api::workspace_connect). `files` are the legacy JSON
+/// files just imported: their id order is the first display order.
+pub(crate) fn connect_stores(
+    state: &AppState,
+    files: &std::collections::HashMap<String, String>,
+    default_root: std::path::PathBuf,
+) -> Result<(), String> {
+    use workspace_api::file_order;
+    // Lock order as everywhere: intents before work.
+    state
+        .intents
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .connect(&file_order(files, "intents.json", Some("intents")))?;
+    state
+        .work
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .connect(&file_order(files, "work.json", None))?;
+    state
+        .experiments
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .connect(&file_order(files, "experiments.json", None))?;
+    state
+        .projects
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .connect(&file_order(files, "projects.json", Some("projects")))?;
+    state
+        .workspace
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .connect(default_root)
 }
 
 pub struct AppState {
@@ -2761,26 +2767,17 @@ pub fn run() {
                     "Could not determine the app data directory; refusing to write work data to the current directory.".into(),
                 );
             }
-            let path = work_file_path(app.handle());
-            let store = WorkStore::load(path)?;
-            let exp_path = experiments_file_path(app.handle());
-            let exp_store = ExperimentStore::load(exp_path)?;
-            let int_path = intents_file_path(app.handle());
-            let int_store = IntentStore::load(int_path)?;
             // Attach to a running Loom backend, or start and supervise one.
             backend::start(app.handle().clone());
-            let project_path = app.handle().path().app_data_dir()?.join("loom-ide/projects.json");
-            let project_store = project::ProjectStore::load(project_path)?;
-            let workspace_settings = workspace_settings_path(app.handle())?;
-            let documents = app.handle().path().document_dir()
-                .map_err(|e| format!("Could not locate your Documents folder: {e}"))?;
-            let workspace_store = WorkspaceStore::load(workspace_settings, documents.join("Loom"))?;
+            // Desktop's data lives in the backend's loom.db. The stores stay
+            // empty until the webview calls workspace_connect, which imports
+            // the legacy JSON files once and loads them (workspace_api.rs).
             app.manage(AppState {
-                work: Mutex::new(store),
-                experiments: Mutex::new(exp_store),
-                intents: Mutex::new(int_store),
-                workspace: Mutex::new(workspace_store),
-                projects: Mutex::new(project_store),
+                work: Mutex::new(WorkStore::pending()),
+                experiments: Mutex::new(ExperimentStore::pending()),
+                intents: Mutex::new(IntentStore::pending()),
+                workspace: Mutex::new(WorkspaceStore::pending()),
+                projects: Mutex::new(project::ProjectStore::pending()),
             });
             if cfg!(debug_assertions) {
                 app.handle().plugin(
@@ -2827,6 +2824,9 @@ pub fn run() {
             get_loom_status,
             backend::loom_backend_status,
             backend::loom_backend_restart,
+            workspace_api::workspace_connect,
+            workspace_api::workspace_connected,
+            workspace_api::workspace_local_storage_set,
             hawk::hawk_recorded_sessions,
             hawk::hawk_recorded_session,
             ask_loom,

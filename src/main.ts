@@ -29,6 +29,8 @@ import {
   getLoomStatus,
   getLoomBackendStatus,
   restartLoomBackend,
+  connectWorkspace,
+  setWorkspaceLocalStorage,
   getServerConfig,
   getSession,
   getSessionHistory,
@@ -164,6 +166,7 @@ import { activeIntentHeading, intentRelation, type IntentRelation } from "./inte
 import { layoutOrbit } from "./orbit-layout";
 import { inspectorEmptyText, showModelCatalog } from "./inspector-state";
 import { listen } from "@tauri-apps/api/event";
+import { collectLocalStorage, hydrate, installMirror } from "./workspace-sync";
 import { BACKEND_STATUS_EVENT, backendOfflinePill, backendOwnerNote, backendWantsRetry, type LoomBackendStatus } from "./backend-status";
 import { applyCodeTheme, createCodeEditor, languageForPath, setCodeLanguage, type CodeEditor } from "./monaco";
 import type { Trace } from "./api";
@@ -293,6 +296,27 @@ let loomStatusKnown = false;
 // The supervised local backend (backend.rs): starting / ready / degraded /
 // stopped. Refines the pill's offline copy; null outside Tauri.
 let backendStatus: LoomBackendStatus | null = null;
+// Desktop's data (work, intents, experiments, projects, durable
+// localStorage) lives in the backend's loom.db; init connects first.
+let workspaceConnected = false;
+let workspaceError = "";
+
+/** Import the legacy local data once and load it from loom.db, before
+    anything reads it. localStorage stays as a cache the backend mirrors. */
+async function connectWorkspaceAtStartup(): Promise<void> {
+  const text = document.getElementById("loom-status-text");
+  if (text) text.textContent = "Loading your work from Loom…";
+  try {
+    const report = await connectWorkspace(collectLocalStorage(localStorage));
+    hydrate(localStorage, report.local_storage);
+    installMirror(localStorage, (key, value) => setWorkspaceLocalStorage(key, value));
+    workspaceConnected = true;
+    workspaceError = "";
+  } catch (err) {
+    workspaceError = err instanceof Error ? err.message : String(err);
+    console.error("Could not load your work from Loom:", workspaceError);
+  }
+}
 let attentionItems: AttentionItem[] = [];
 let sessions: Session[] = [];
 let selectedSessionId: string | null = null;
@@ -8914,6 +8938,12 @@ function currentLoomState(): SphereState {
 function applyBackendStatus(next: LoomBackendStatus) {
   const was = backendStatus?.phase;
   backendStatus = next;
+  // Startup could not reach the backend: now that it is up, start over so
+  // every view loads from loom.db.
+  if (next.phase === "ready" && isTauri && !workspaceConnected && workspaceError) {
+    location.reload();
+    return;
+  }
   if (next.phase !== was && (next.phase === "ready" || loomReachable)) {
     void getLoomStatus().then((s) => setLoomReachable(s.online, s.detail));
   }
@@ -9169,6 +9199,7 @@ function initCodeEditor() {
 // ---------------------------------------------------------------------------
 
 async function init() {
+  if (isTauri) await connectWorkspaceAtStartup();
   loadLayers();
   installLocalProjects(document.getElementById("local-project-controls")!);
   applyLayerClasses();
@@ -9185,6 +9216,7 @@ async function init() {
   // Chat starts empty, with a short hint. A draft typed earlier is
   // restored, so closing the panel never loses an unsent message.
   showChatHint();
+  if (workspaceError) addChatError(`Your work could not be loaded from Loom, so changes will not be saved yet: ${workspaceError}`);
   restoreChatDraft();
   renderStatusPill();
   $("#chat-text").addEventListener("input", saveChatDraft);

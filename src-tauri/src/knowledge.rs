@@ -8,7 +8,6 @@ use std::{
     sync::Mutex,
     time::{SystemTime, UNIX_EPOCH},
 };
-use tauri::Manager;
 
 pub const FOLDERS: &[&str] = &[
     "00 Inbox/Agent Proposals",
@@ -1088,43 +1087,34 @@ pub struct CanvasPosition {
     pub y: f64,
 }
 
-fn canvas_layout_path(app: &tauri::AppHandle) -> Result<PathBuf, String> {
-    let dir = app
-        .path()
-        .app_data_dir()
-        .map_err(|e| format!("No app data dir: {e}"))?
-        .join("loom-ide");
-    fs::create_dir_all(&dir).map_err(|e| format!("Cannot create {}: {e}", dir.display()))?;
-    Ok(dir.join("canvas-layout.json"))
+/// The canvas layout is UI state in the backend's loom.db (scope
+/// "knowledge", key "canvas-layout"), as the Desktop import stores it.
+#[tauri::command]
+pub async fn knowledge_canvas_layout_save(positions: Vec<CanvasPosition>) -> Result<(), String> {
+    use crate::workspace_api as api;
+    if !api::connected() {
+        return Err(api::NOT_CONNECTED.into());
+    }
+    let value = serde_json::to_value(&positions).map_err(|e| e.to_string())?;
+    tauri::async_runtime::spawn_blocking(move || api::put_ui(api::SCOPE_KNOWLEDGE, "canvas-layout", &value))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| format!("Cannot save layout: {e}"))
 }
 
 #[tauri::command]
-pub fn knowledge_canvas_layout_save(
-    app: tauri::AppHandle,
-    positions: Vec<CanvasPosition>,
-) -> Result<(), String> {
-    let path = canvas_layout_path(&app)?;
-    let json = serde_json::to_string(&positions).map_err(|e| e.to_string())?;
-    // Atomic write (QC-19): the layout lands via a temp file + rename, so
-    // a crash mid-write leaves the previous layout intact, and the error
-    // surfaces instead of being swallowed.
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, json).map_err(|e| format!("Cannot save layout: {e}"))?;
-    std::fs::rename(&tmp, &path).map_err(|e| {
-        let _ = std::fs::remove_file(&tmp);
-        format!("Cannot save layout: {e}")
-    })
-}
-
-#[tauri::command]
-pub fn knowledge_canvas_layout_load(app: tauri::AppHandle) -> Result<Vec<CanvasPosition>, String> {
-    let path = canvas_layout_path(&app)?;
-    let raw = match std::fs::read(&path) {
-        Ok(raw) => raw,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(format!("Cannot read layout: {e}")),
-    };
-    serde_json::from_slice(&raw).map_err(|e| format!("Layout file invalid: {e}"))
+pub async fn knowledge_canvas_layout_load() -> Result<Vec<CanvasPosition>, String> {
+    use crate::workspace_api as api;
+    if !api::connected() {
+        return Ok(Vec::new());
+    }
+    let mut ui = tauri::async_runtime::spawn_blocking(|| api::list_ui(api::SCOPE_KNOWLEDGE))
+        .await
+        .map_err(|e| e.to_string())??;
+    match ui.remove("canvas-layout") {
+        None => Ok(Vec::new()),
+        Some(v) => serde_json::from_value(v).map_err(|e| format!("Layout invalid: {e}")),
+    }
 }
 #[tauri::command]
 pub async fn knowledge_sync_from_loom() -> Result<usize, String> {
