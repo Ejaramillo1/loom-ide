@@ -8,10 +8,15 @@
 //! match the backend's Desktop importer (`pkg/workspace/desktop_import.go`).
 //!
 //! Lifecycle: the stores start *pending* (they read and write nothing). The
-//! webview calls `workspace_connect` first thing; Desktop then sends its old
-//! JSON files and localStorage to `importDesktopState` (idempotent: the same
-//! content imports once), loads every store from the backend and switches
-//! them to write-through. The old JSON files are only ever read after that.
+//! webview calls `workspace_connect` first thing; Desktop sends its old
+//! JSON files and localStorage to `importDesktopState` the first time (or
+//! when the files change), then loads every store from the backend and
+//! switches them to write-through. On later startups the import is
+//! skipped when the legacy files are unchanged: the backend keys its
+//! import dedup on the files AND localStorage, so re-submitting after a
+//! preference or chat-draft change would re-import the stale files over
+//! newer records (and un-delete removed ones). The old JSON files are
+//! only ever read after that.
 //!
 //! TODO(remove-local-files): once the import is verified on every machine,
 //! delete the legacy files (work.json, intents.json, experiments.json,
@@ -42,6 +47,16 @@ pub(crate) const SCOPE_LOCAL_STORAGE: &str = "desktop.localStorage";
 /// Desktop-only: the display order of each record kind (the backend lists
 /// records by last update).
 pub(crate) const SCOPE_ORDER: &str = "desktop.order";
+/// UI-state scope holding Desktop's own import bookkeeping. Deliberately NOT
+/// `desktop.localStorage`: that scope is mirrored into the webview, and the
+/// backend importer writes it. Nothing else reads or writes this scope.
+/// The marker lives in the backend's UI state, so it is scoped to this
+/// backend database: a fresh/disposable database has no marker and the
+/// import runs. A marker stored on Desktop would skip the import after
+/// the database was replaced and lose the legacy data.
+pub(crate) const SCOPE_IMPORT: &str = "desktop.import";
+/// Key of the legacy-files fingerprint recorded after a successful import.
+pub(crate) const KEY_LEGACY_FILES_SHA256: &str = "legacy_files_sha256";
 
 /// Who Desktop records as the author of a change.
 const CHANGED_BY: &str = "loom-desktop";
@@ -544,9 +559,49 @@ pub(crate) fn file_order(
         .unwrap_or_default()
 }
 
+/// SHA-256 of the legacy files only, as lowercase hex. Names are sorted and
+/// each file contributes `file\0<name>\0<len>\0` + raw bytes — the same
+/// framing the backend's `desktopStateSHA` uses for its file section
+/// (`pkg/storage/sqlite/workspace_store.go`), so the two fingerprints are
+/// comparable. localStorage is deliberately NOT an input: a preference or
+/// chat-draft change must never change this fingerprint, because the
+/// backend keys its import dedup on files AND localStorage and a
+/// re-submission would overwrite newer records (and un-delete removed
+/// ones) with the stale files.
+pub(crate) fn legacy_files_fingerprint(files: &HashMap<String, String>) -> String {
+    use sha2::{Digest, Sha256};
+    let mut names: Vec<&String> = files.keys().collect();
+    names.sort();
+    let mut h = Sha256::new();
+    for name in names {
+        let bytes = files[name].as_bytes();
+        h.update(format!("file\0{name}\0{}\0", bytes.len()));
+        h.update(bytes);
+    }
+    let mut out = String::with_capacity(64);
+    for b in h.finalize() {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
+}
+
+/// Whether the legacy files must be (re-)submitted to the backend: only when
+/// no import of these exact files is recorded, or the files changed since
+/// the recorded import. A matching marker means "already imported", even
+/// though the webview's localStorage has changed since — localStorage is
+/// mirrored write-through after connect, so the backend already holds it.
+pub(crate) fn legacy_import_needed(marker: Option<&str>, fingerprint: &str) -> bool {
+    marker != Some(fingerprint)
+}
+
 #[derive(Debug, Serialize)]
 pub(crate) struct ConnectReport {
+    /// True when the backend reported the import as already done, or when
+    /// Desktop skipped the import because the legacy files were already
+    /// imported (the recorded files fingerprint still matches).
     pub already_imported: bool,
+    /// Counts from the import that ran, or `{}` when Desktop skipped the
+    /// import and the backend ran nothing to count.
     pub counts: Value,
     /// Knowledge vault import: counts, or the error that stopped it (the
     /// rest of the workspace still connects).
@@ -584,8 +639,12 @@ pub(crate) fn import(
     )
 }
 
-/// Connect the stores: wait for the backend, import the legacy data (a
-/// no-op when this exact content was imported before), load every store.
+/// Connect the stores: wait for the backend, import the legacy data the
+/// first time (or when the files changed), load every store. When the
+/// legacy files are unchanged since the last successful import, the
+/// import POST is skipped entirely: the backend would otherwise treat a
+/// localStorage change as new content and re-import the stale files over
+/// newer records.
 #[tauri::command]
 pub(crate) async fn workspace_connect(
     app: tauri::AppHandle,
@@ -602,7 +661,52 @@ pub(crate) async fn workspace_connect(
     tauri::async_runtime::spawn_blocking(move || {
         wait_for_backend(Duration::from_secs(90))?;
         let files = legacy_files(&dir);
-        let result = import(&files, &local_storage)?;
+        let fingerprint = legacy_files_fingerprint(&files);
+        // Skip the import when these exact files were already imported.
+        // The backend keys its import dedup on the files AND localStorage,
+        // so re-submitting after a preference or chat-draft change would
+        // re-import the stale files over newer records (and un-delete
+        // removed ones). The marker is the files fingerprint recorded in
+        // the backend's UI state after a successful import, so it is
+        // scoped to this backend database: a fresh/disposable database
+        // has no marker and the import runs.
+        let marker = list_ui(SCOPE_IMPORT)?
+            .remove(KEY_LEGACY_FILES_SHA256)
+            .and_then(|v| v.as_str().map(str::to_string));
+        let (already_imported, counts) =
+            if legacy_import_needed(marker.as_deref(), &fingerprint) {
+                let result = import(&files, &local_storage)?;
+                // Record the import only after it succeeded: a failed
+                // import must not leave a marker claiming the files are
+                // in the backend. The write is idempotent, so retry it
+                // briefly before failing the connect; a lost marker would
+                // let the next startup re-import.
+                let mut written = false;
+                for _ in 0..3 {
+                    if put_ui(SCOPE_IMPORT, KEY_LEGACY_FILES_SHA256, &json!(fingerprint)).is_ok()
+                    {
+                        written = true;
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(200));
+                }
+                if !written {
+                    return Err("Imported the legacy files but could not record the import; not connecting so the next startup retries.".into());
+                }
+                (
+                    result
+                        .get("alreadyImported")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                    result.get("counts").cloned().unwrap_or(Value::Null),
+                )
+            } else {
+                // The legacy files are unchanged since the last successful
+                // import: do not re-submit them. The stores load from the
+                // backend below, and localStorage is backend-wins as before.
+                // No import ran, so there are no counts to report.
+                (true, json!({}))
+            };
         let state = handle.state::<crate::AppState>();
         crate::connect_stores(&state, &files, documents.join("Loom"))?;
         CONNECTED.store(true, Ordering::SeqCst);
@@ -622,11 +726,8 @@ pub(crate) async fn workspace_connect(
             })
             .collect();
         Ok(ConnectReport {
-            already_imported: result
-                .get("alreadyImported")
-                .and_then(Value::as_bool)
-                .unwrap_or(false),
-            counts: result.get("counts").cloned().unwrap_or(Value::Null),
+            already_imported,
+            counts,
             notes,
             notes_error,
             local_storage,
@@ -836,5 +937,80 @@ mod tests {
         assert_eq!(file_order(&files, "work.json", None), ["w1", "w2"]);
         assert_eq!(file_order(&files, "intents.json", Some("intents")), ["i1"]);
         assert!(file_order(&files, "missing.json", None).is_empty());
+    }
+
+    fn files(pairs: &[(&str, &str)]) -> HashMap<String, String> {
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn legacy_files_fingerprint_matches_backend_framing() {
+        // Pinned against the backend's desktopStateSHA file section
+        // (verified with an independent SHA-256 implementation).
+        assert_eq!(
+            legacy_files_fingerprint(&files(&[("work.json", "[]")])),
+            "1467084b00c7f52c29519a848a47830c5940d4d0cb30c472aa1d07d6d977a250"
+        );
+        assert_eq!(
+            legacy_files_fingerprint(&files(&[("work.json", "[]"), ("intents.json", "[]")])),
+            "e2caef4c937eb7d774f54f5f9b1fb617ce539de1974b0e025121e641ea827413"
+        );
+        assert_eq!(
+            legacy_files_fingerprint(&HashMap::new()),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+    }
+
+    #[test]
+    fn legacy_files_fingerprint_is_order_independent_and_hex() {
+        let a = legacy_files_fingerprint(&files(&[("work.json", "[]"), ("projects.json", "{}")]));
+        let b = legacy_files_fingerprint(&files(&[("projects.json", "{}"), ("work.json", "[]")]));
+        assert_eq!(a, b);
+        assert_eq!(a.len(), 64);
+        assert!(
+            a.chars()
+                .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+        );
+    }
+
+    #[test]
+    fn local_storage_change_alone_does_not_require_reimport() {
+        // The fingerprint takes the files only, so a preference or chat-draft
+        // change (localStorage) cannot change it: with the recorded marker
+        // still matching, the import is skipped and the stale files are
+        // never re-submitted over newer records. This is the F01 regression.
+        let fp = legacy_files_fingerprint(&files(&[("work.json", "[{\"id\":\"w1\"}]")]));
+        assert!(!legacy_import_needed(Some(&fp), &fp));
+    }
+
+    #[test]
+    fn changed_legacy_file_requires_reimport() {
+        let old = legacy_files_fingerprint(&files(&[("work.json", "[{\"id\":\"w1\"}]")]));
+        let new = legacy_files_fingerprint(&files(&[(
+            "work.json",
+            "[{\"id\":\"w1\",\"title\":\"B\"}]",
+        )]));
+        assert_ne!(old, new);
+        assert!(legacy_import_needed(Some(&old), &new));
+    }
+
+    #[test]
+    fn added_or_removed_legacy_file_requires_reimport() {
+        let one = legacy_files_fingerprint(&files(&[("work.json", "[]")]));
+        let two = legacy_files_fingerprint(&files(&[("work.json", "[]"), ("intents.json", "[]")]));
+        assert_ne!(one, two);
+        assert!(legacy_import_needed(Some(&one), &two));
+        assert!(legacy_import_needed(Some(&two), &one));
+    }
+
+    #[test]
+    fn no_marker_means_first_import_runs() {
+        // Fresh/disposable backend database: no marker is recorded, so the
+        // import runs and seeds the records and UI state.
+        let fp = legacy_files_fingerprint(&files(&[("work.json", "[]")]));
+        assert!(legacy_import_needed(None, &fp));
     }
 }
