@@ -174,6 +174,7 @@ import { classifySpanError, focusGraph, inspectSpan, projectSpans, type SpanTab 
 import { createExecutionGraph, renderInspectorTabs } from "./execution-graph-view";
 import { installTrajectoryView } from "./trajectory-view";
 import { installTraceBrowser, liveTraceRootOnly } from "./trace-browser";
+import { recordedUserRequest } from "./recorded-prompt";
 import { createKnowledgeGraph } from "./knowledge-graph-view";
 import { sessionCostTotal, sessionLabel } from "./session-conversation";
 import { installLocalProjects } from "./local-projects";
@@ -7835,7 +7836,11 @@ function loadChatForWork(workId: string | null, sessionId: string | null) {
   const key = workId ?? UNASSIGNED_KEY;
   const cached = chatCache.get(key);
   if (cached && cached.length > 0) {
+    // Cache-first: show the cached copy now, then replace it with the
+    // selected session's recorded history once that fetch succeeds. Without
+    // the fetch, picking another session kept showing this work's last chat.
     renderChatMessages(cached);
+    if (sessionId) void loadChatHistory(sessionId, workId);
     return;
   }
   if (sessionId) {
@@ -7852,9 +7857,11 @@ async function loadChatHistory(sessionId: string, workId: string | null) {
   try {
     const messages = await getSessionHistory(sessionId);
     setLoomReachable(true);
+    // The selection moved on while this was loading: leave the log alone.
+    if (selectedSessionId !== sessionId) return;
     const msgs: CachedChatMsg[] = messages.flatMap((m) =>
       m.content && m.content.trim()
-        ? [{ who: m.role === "user" ? "user" : "loom", text: m.content }]
+        ? [m.role === "user" ? { who: "user", text: recordedUserRequest(m.content) } : { who: "loom", text: m.content }]
         : [],
     );
     if (workId) {
