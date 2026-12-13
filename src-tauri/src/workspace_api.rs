@@ -8,21 +8,20 @@
 //! match the backend's Desktop importer (`pkg/workspace/desktop_import.go`).
 //!
 //! Lifecycle: the stores start *pending* (they read and write nothing). The
-//! webview calls `workspace_connect` first thing; Desktop sends its old
-//! JSON files and localStorage to `importDesktopState` the first time the
-//! backend holds no records, then loads every store from the backend and
-//! switches them to write-through. On later startups the import is
-//! skipped when the legacy files are unchanged: the backend keys its
-//! import dedup on the files AND localStorage, so re-submitting after a
-//! preference or chat-draft change would re-import the stale files over
-//! newer records (and un-delete removed ones). The import is also skipped
-//! when the backend already holds any record (live or deleted): an
-//! earlier Desktop always imported on connect, so records present means
-//! the files were already imported once — including on the first upgraded
-//! startup, where no marker exists yet. The legacy files are a one-time
-//! seed; once the backend holds records it is the source of truth, so a
-//! hand-edited legacy file with genuinely new items does not import. The
-//! old JSON files are only ever read after that.
+//! webview calls `workspace_connect` first thing; Desktop fingerprints its
+//! old JSON files and compares that against the marker recorded in the
+//! backend after the last successful import. When they match, the import
+//! is skipped — the marker only avoids re-submitting unchanged files. When
+//! the marker is absent or the files changed, Desktop sends the files and
+//! localStorage to `importDesktopState`, even into a populated backend: a
+//! nonempty backend does not prove this snapshot was processed (a partial
+//! migration can still be missing IDs), and the backend importer
+//! preserves existing records and tombstones while inserting only the
+//! missing IDs and UI keys, so the submission completes first-upgrade and
+//! partial migrations without overwriting newer work or resurrecting
+//! deleted records. Then Desktop loads every store from the backend and
+//! switches them to write-through. The old JSON files are only ever read
+//! after that.
 //!
 //! TODO(remove-local-files): once the import is verified on every machine,
 //! delete the legacy files (work.json, intents.json, experiments.json,
@@ -60,12 +59,10 @@ pub(crate) const SCOPE_ORDER: &str = "desktop.order";
 /// backend database: a fresh/disposable database has no marker and the
 /// import runs. A marker stored on Desktop would skip the import after
 /// the database was replaced and lose the legacy data. The marker is
-/// written after a successful import, or after a skip because the backend
-/// already holds records; in both cases it records the fingerprint of the
-/// files that are accounted for.
+/// written only after a successful import, and records the fingerprint of
+/// the files that import processed.
 pub(crate) const SCOPE_IMPORT: &str = "desktop.import";
-/// Key of the legacy-files fingerprint recorded after a successful import
-/// or after a skip because the backend already holds records.
+/// Key of the legacy-files fingerprint recorded after a successful import.
 pub(crate) const KEY_LEGACY_FILES_SHA256: &str = "legacy_files_sha256";
 
 /// Who Desktop records as the author of a change.
@@ -575,9 +572,9 @@ pub(crate) fn file_order(
 /// (`pkg/storage/sqlite/workspace_store.go`), so the two fingerprints are
 /// comparable. localStorage is deliberately NOT an input: a preference or
 /// chat-draft change must never change this fingerprint, because the
-/// backend keys its import dedup on files AND localStorage and a
-/// re-submission would overwrite newer records (and un-delete removed
-/// ones) with the stale files.
+/// backend keys its own import dedup on files AND localStorage — without
+/// a files-only marker, every draft change would re-submit the unchanged
+/// files and re-run the import for nothing.
 pub(crate) fn legacy_files_fingerprint(files: &HashMap<String, String>) -> String {
     use sha2::{Digest, Sha256};
     let mut names: Vec<&String> = files.keys().collect();
@@ -597,82 +594,24 @@ pub(crate) fn legacy_files_fingerprint(files: &HashMap<String, String>) -> Strin
 
 /// Whether the legacy files must be (re-)submitted to the backend: only when
 /// no import of these exact files is recorded, or the files changed since
-/// the recorded import. A matching marker means "already imported", even
-/// though the webview's localStorage has changed since — localStorage is
-/// mirrored write-through after connect, so the backend already holds it.
+/// the recorded import. A matching marker means these exact files were
+/// submitted and the import succeeded, so re-submitting them is skipped —
+/// even though the webview's localStorage has changed since, because
+/// localStorage is mirrored write-through after connect and the backend
+/// already holds it. An absent or mismatching marker always submits, even
+/// into a populated backend: a nonempty backend does not prove this
+/// snapshot was processed (a partial migration can still be missing IDs),
+/// and the backend importer preserves existing records and tombstones
+/// while inserting only the missing IDs and UI keys.
 pub(crate) fn legacy_import_needed(marker: Option<&str>, fingerprint: &str) -> bool {
     marker != Some(fingerprint)
 }
 
-/// What one startup does about the legacy import.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ImportDecision {
-    /// The recorded fingerprint matches these exact files: nothing to do,
-    /// and no records probe is needed.
-    AlreadyImported,
-    /// The backend already holds records, so the files were imported once
-    /// by an earlier Desktop: skip the import and record the marker.
-    BackendHasRecords,
-    /// No marker and no records: run the full import.
-    Import,
-}
-
-/// Decide the legacy import for one startup. The records probe is only
-/// consulted when the marker does not match — a matching marker skips
-/// without any records call. A probe failure is an error: the connect
-/// fails safe with the stores pending rather than importing on an
-/// ambiguous signal.
-pub(crate) fn decide_import(
-    marker: Option<&str>,
-    fingerprint: &str,
-    backend_has_records: impl FnOnce() -> Result<bool, String>,
-) -> Result<ImportDecision, String> {
-    if !legacy_import_needed(marker, fingerprint) {
-        return Ok(ImportDecision::AlreadyImported);
-    }
-    if backend_has_records()? {
-        Ok(ImportDecision::BackendHasRecords)
-    } else {
-        Ok(ImportDecision::Import)
-    }
-}
-
-/// The records-existence probe: one kind-less list, deleted rows included,
-/// one row at most — the answer is existence, not content. `includeDeleted`
-/// is required: a workspace whose records were all deleted still holds
-/// rows, and must not look empty, or the import would resurrect them.
-fn records_existence_path() -> String {
-    "/v1/workspace/records?includeDeleted=true&limit=1".to_string()
-}
-
-/// Whether the backend holds any workspace record at all, live or deleted,
-/// from a ListRecords response. A missing or malformed `records` array is
-/// an error, never "empty": the guard must not import on an ambiguous
-/// signal.
-fn has_records_response(v: &Value) -> Result<bool, String> {
-    let records = v
-        .get("records")
-        .and_then(Value::as_array)
-        .ok_or_else(|| "Unexpected workspace records response: missing records".to_string())?;
-    Ok(!records.is_empty())
-}
-
-/// Whether the backend holds any workspace record at all, live or deleted.
-/// Asks for deleted rows too (see `records_existence_path`): the old
-/// Desktop always imported on connect, so any row — live or deleted —
-/// proves the legacy files were already imported once.
-pub(crate) fn backend_has_records() -> Result<bool, String> {
-    let v = request("GET", &records_existence_path(), None)?;
-    has_records_response(&v)
-}
-
 /// Record the files fingerprint as imported, with a bounded retry. Returns
-/// whether it stuck. The two callers treat failure differently on purpose:
-/// after an import the marker is the only thing standing between the next
-/// startup and a re-import, so a lost marker fails the connect and the
-/// next startup retries; after a records-present skip the records check
-/// itself will skip again next startup, so a lost marker is harmless and
-/// the connect proceeds.
+/// whether it stuck. Called only after a successful import: the marker is
+/// what lets the next startup skip re-submitting these exact files, so if
+/// it cannot be recorded the connect fails and the next startup retries
+/// while the files are still the same.
 fn try_record_import_marker(fingerprint: &str) -> bool {
     for _ in 0..3 {
         if put_ui(SCOPE_IMPORT, KEY_LEGACY_FILES_SHA256, &json!(fingerprint)).is_ok() {
@@ -685,12 +624,10 @@ fn try_record_import_marker(fingerprint: &str) -> bool {
 
 #[derive(Debug, Serialize)]
 pub(crate) struct ConnectReport {
-    /// True when the backend reported the import as already done, when
-    /// Desktop skipped the import because the legacy files were already
-    /// imported (the recorded files fingerprint still matches), or when
-    /// Desktop skipped it because the backend already holds records (the
-    /// files were imported once by an earlier Desktop). False only when an
-    /// import ran and the backend reported it as new.
+    /// True when the backend reported the import as already done, or when
+    /// Desktop skipped the import because the recorded files fingerprint
+    /// still matches. False only when an import ran and the backend
+    /// reported it as new.
     pub already_imported: bool,
     /// Counts from the import that ran, or `{}` when Desktop skipped the
     /// import and the backend ran nothing to count.
@@ -731,12 +668,13 @@ pub(crate) fn import(
     )
 }
 
-/// Connect the stores: wait for the backend, import the legacy data only
-/// when the backend holds no records yet, load every store. The import
-/// POST is skipped entirely when the legacy files are unchanged since the
-/// last successful import, or when the backend already holds any record:
-/// the backend would otherwise treat a localStorage change as new content
-/// and re-import the stale files over newer records.
+/// Connect the stores: wait for the backend, submit the legacy import when
+/// the recorded files fingerprint does not match, load every store. The
+/// import POST is skipped only when the legacy files are unchanged since
+/// the last successful import; otherwise it is submitted even into a
+/// populated backend, because a nonempty backend does not prove this
+/// snapshot was processed and the backend importer preserves existing
+/// records and tombstones while inserting only the missing IDs.
 #[tauri::command]
 pub(crate) async fn workspace_connect(
     app: tauri::AppHandle,
@@ -754,67 +692,49 @@ pub(crate) async fn workspace_connect(
         wait_for_backend(Duration::from_secs(90))?;
         let files = legacy_files(&dir);
         let fingerprint = legacy_files_fingerprint(&files);
-        // Skip the import when these exact files were already imported.
-        // The backend keys its import dedup on the files AND localStorage,
-        // so re-submitting after a preference or chat-draft change would
-        // re-import the stale files over newer records (and un-delete
-        // removed ones). The marker is the files fingerprint recorded in
-        // the backend's UI state after a successful import, so it is
-        // scoped to this backend database: a fresh/disposable database
-        // has no marker and the import runs.
+        // Skip the import only when these exact files were already
+        // submitted and the import succeeded: the marker is the files
+        // fingerprint recorded in the backend's UI state after a
+        // successful import, so it is scoped to this backend database (a
+        // fresh/disposable database has no marker and the import runs).
+        // The backend keys its own import dedup on the files AND
+        // localStorage, so without this files-only marker every
+        // preference or chat-draft change would re-submit the unchanged
+        // files. When the marker does not match, the import is submitted
+        // even into a populated backend: a nonempty backend does not
+        // prove this snapshot was processed (a partial migration can
+        // still be missing IDs), and the backend importer preserves
+        // existing records and tombstones while inserting only the
+        // missing IDs and UI keys — so the first upgraded startup and
+        // any partial migration complete without overwriting newer work
+        // or resurrecting deleted records.
         let marker = list_ui(SCOPE_IMPORT)?
             .remove(KEY_LEGACY_FILES_SHA256)
             .and_then(|v| v.as_str().map(str::to_string));
-        // The marker alone cannot protect the first upgraded startup:
-        // there is no marker yet, and the backend keys its import dedup
-        // on the files AND localStorage, so the first re-submission would
-        // re-import the stale files over newer records (and un-delete
-        // removed ones). When the marker does not match, ask the backend
-        // whether it already holds any record: an earlier Desktop always
-        // imported on connect, so records present — live or deleted —
-        // means the files were already imported once.
-        let (already_imported, counts) = match decide_import(
-            marker.as_deref(),
-            &fingerprint,
-            backend_has_records,
-        )? {
-            ImportDecision::AlreadyImported => {
-                // The legacy files are unchanged since the last successful
-                // import: do not re-submit them. The stores load from the
-                // backend below, and localStorage is backend-wins as before.
-                // No import ran, so there are no counts to report.
-                (true, json!({}))
+        let (already_imported, counts) = if legacy_import_needed(marker.as_deref(), &fingerprint)
+        {
+            let result = import(&files, &local_storage)?;
+            // Record the import only after it succeeded: a failed import
+            // must not leave a marker claiming the files are in the
+            // backend. A lost marker would let the next startup
+            // re-submit, so failing the connect makes the next startup
+            // retry while the files are still the same.
+            if !try_record_import_marker(&fingerprint) {
+                return Err("Imported the legacy files but could not record the import; not connecting so the next startup retries.".into());
             }
-            ImportDecision::BackendHasRecords => {
-                // The backend already holds records: skip the import and
-                // record the marker so later startups skip on the marker
-                // alone. The legacy files are a one-time seed; once the
-                // backend holds records it is the source of truth, so a
-                // hand-edited legacy file with genuinely new items does
-                // not import (the files stay on disk for manual recovery).
-                // A lost marker here is harmless — the records check will
-                // skip again next startup — so this write is best-effort.
-                try_record_import_marker(&fingerprint);
-                (true, json!({}))
-            }
-            ImportDecision::Import => {
-                let result = import(&files, &local_storage)?;
-                // Record the import only after it succeeded: a failed
-                // import must not leave a marker claiming the files are
-                // in the backend. A lost marker would let the next startup
-                // re-import, so failing the connect makes the next startup
-                // retry while the files are still the same.
-                if !try_record_import_marker(&fingerprint) {
-                    return Err("Imported the legacy files but could not record the import; not connecting so the next startup retries.".into());
-                }
-                (
-                    result
-                        .get("alreadyImported")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false),
-                    result.get("counts").cloned().unwrap_or(Value::Null),
-                )
-            }
+            (
+                result
+                    .get("alreadyImported")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                result.get("counts").cloned().unwrap_or(Value::Null),
+            )
+        } else {
+            // The legacy files are unchanged since the last successful
+            // import: do not re-submit them. The stores load from the
+            // backend below, and localStorage is backend-wins as before.
+            // No import ran, so there are no counts to report.
+            (true, json!({}))
         };
         let state = handle.state::<crate::AppState>();
         crate::connect_stores(&state, &files, documents.join("Loom"))?;
@@ -1089,14 +1009,18 @@ mod tests {
     fn local_storage_change_alone_does_not_require_reimport() {
         // The fingerprint takes the files only, so a preference or chat-draft
         // change (localStorage) cannot change it: with the recorded marker
-        // still matching, the import is skipped and the stale files are
-        // never re-submitted over newer records. This is the F01 regression.
+        // still matching, the import is skipped instead of re-submitting
+        // unchanged files. This is the marker's only job.
         let fp = legacy_files_fingerprint(&files(&[("work.json", "[{\"id\":\"w1\"}]")]));
         assert!(!legacy_import_needed(Some(&fp), &fp));
     }
 
     #[test]
     fn changed_legacy_file_requires_reimport() {
+        // A marker mismatch always submits, even into a populated backend:
+        // the backend importer preserves existing records and tombstones
+        // and inserts only the missing IDs, so a changed snapshot can
+        // complete a partial migration without overwriting newer work.
         let old = legacy_files_fingerprint(&files(&[("work.json", "[{\"id\":\"w1\"}]")]));
         let new = legacy_files_fingerprint(&files(&[(
             "work.json",
@@ -1116,103 +1040,15 @@ mod tests {
     }
 
     #[test]
-    fn no_marker_means_first_import_runs() {
-        // Fresh/disposable backend database: no marker is recorded, so the
-        // import runs and seeds the records and UI state.
+    fn no_marker_submits_import_even_into_populated_backend() {
+        // No marker is recorded: this is the fresh-backend case, the first
+        // upgraded startup, and the partial-migration case at once. The
+        // import always submits — a nonempty backend is not proof this
+        // snapshot was processed, and the backend importer preserves
+        // existing records and tombstones while inserting missing IDs.
+        // The decision takes no backend input, so nothing about the
+        // backend's contents can suppress the submission.
         let fp = legacy_files_fingerprint(&files(&[("work.json", "[]")]));
         assert!(legacy_import_needed(None, &fp));
-    }
-
-    #[test]
-    fn marker_match_skips_without_any_records_probe() {
-        // The marker match is the fast path: the records probe must not
-        // even be consulted. The probe panics if called, so this fails
-        // if the decision ever reaches it on a matching marker.
-        let fp = legacy_files_fingerprint(&files(&[("work.json", "[]")]));
-        let decision = decide_import(Some(&fp), &fp, || {
-            panic!("records probe must not run on a matching marker")
-        });
-        assert_eq!(decision.unwrap(), ImportDecision::AlreadyImported);
-    }
-
-    #[test]
-    fn records_present_skips_import_without_marker() {
-        // First upgraded startup: no marker exists yet, but the backend
-        // already holds records, so the files were imported once by an
-        // earlier Desktop — skip instead of re-importing (concern 1).
-        let fp = legacy_files_fingerprint(&files(&[("work.json", "[]")]));
-        let decision = decide_import(None, &fp, || Ok(true));
-        assert_eq!(decision.unwrap(), ImportDecision::BackendHasRecords);
-    }
-
-    #[test]
-    fn changed_files_still_skip_when_backend_has_records() {
-        // A genuinely changed legacy file with records in the backend:
-        // the backend is the source of truth once connected, so the
-        // files do not re-import (concern 2's Desktop-side exposure).
-        let old = legacy_files_fingerprint(&files(&[("work.json", "[]")]));
-        let new = legacy_files_fingerprint(&files(&[("work.json", "[{\"id\":\"w1\"}]")]));
-        let decision = decide_import(Some(&old), &new, || Ok(true));
-        assert_eq!(decision.unwrap(), ImportDecision::BackendHasRecords);
-    }
-
-    #[test]
-    fn deleted_rows_count_as_backend_records() {
-        // The records probe asks for deleted rows too
-        // (`includeDeleted=true`): a workspace whose records were all
-        // deleted still holds rows, and must not look empty — otherwise
-        // the import would resurrect them. The probe returning true
-        // stands for "a deleted row is present"; the live backend
-        // behavior behind it is verified against the real server, not
-        // here.
-        let fp = legacy_files_fingerprint(&files(&[("work.json", "[]")]));
-        let decision = decide_import(None, &fp, || Ok(true));
-        assert_eq!(decision.unwrap(), ImportDecision::BackendHasRecords);
-    }
-
-    #[test]
-    fn no_records_no_marker_runs_import() {
-        // Fresh backend: no marker and no records at all, so the full
-        // import runs and seeds the records and UI state.
-        let fp = legacy_files_fingerprint(&files(&[("work.json", "[]")]));
-        let decision = decide_import(None, &fp, || Ok(false));
-        assert_eq!(decision.unwrap(), ImportDecision::Import);
-    }
-
-    #[test]
-    fn records_probe_failure_fails_safe() {
-        // The probe cannot tell whether the backend holds records, so
-        // the connect must fail with the stores pending rather than
-        // importing on an ambiguous signal.
-        let fp = legacy_files_fingerprint(&files(&[("work.json", "[]")]));
-        let decision = decide_import(None, &fp, || Err("backend unreachable".to_string()));
-        assert!(decision.is_err());
-    }
-
-    #[test]
-    fn records_existence_probe_includes_deleted_rows() {
-        // Pinned: the probe must ask for deleted rows and cap the
-        // answer at one row. Dropping `includeDeleted` would let an
-        // all-deleted workspace look empty and resurrect its records.
-        assert_eq!(
-            records_existence_path(),
-            "/v1/workspace/records?includeDeleted=true&limit=1"
-        );
-    }
-
-    #[test]
-    fn has_records_response_counts_deleted_rows() {
-        // A row with a deleted timestamp is still a row: the guard
-        // answers on array presence, not on live rows.
-        let live = json!({"records": [{"kind": "work_item", "id": "w1", "deletedAtMs": 0}]});
-        assert!(has_records_response(&live).unwrap());
-        let deleted = json!({"records": [{"kind": "work_item", "id": "w1", "deletedAtMs": 1765570000000i64}]});
-        assert!(has_records_response(&deleted).unwrap());
-        let empty = json!({"records": []});
-        assert!(!has_records_response(&empty).unwrap());
-        let missing = json!({});
-        assert!(has_records_response(&missing).is_err());
-        let malformed = json!({"records": "nope"});
-        assert!(has_records_response(&malformed).is_err());
     }
 }
