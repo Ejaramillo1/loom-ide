@@ -10,7 +10,7 @@ import { svgNode } from "./knowledge";
 import { buildGraphModel, COL_GAP, filterModel, layoutModel, lineageStates, neighbourhood, NODE_H, NODE_W, PAD, ROW_GAP, scopeKey, type GraphKind, type GraphModel, type GraphNode, type GraphScope, type LineageState, type Placed } from "./knowledge-graph-model";
 import { exactIndexedTrace, experimentReference, formatRecordedDuration, formatTraceNodeDuration, formatTraceStart, formatTraceSumDuration, liveTraceRootOnly, liveTraceSessionId, lookupIndexedTrace, normalizeTraceSource, recordedTraceDurationUs, recordedTraceScope, TRACE_SOURCE_KEY } from "./trace-browser";
 import { conversationTurns, historyExtras, toolCallFacts, toolResultView, turnCostLabel } from "./session-conversation";
-import { buildFlow, discloseFlow, disconnectedRootIds, FLOW_COL, FLOW_ROW, FLOW_TYPE_LABEL, flowRelated, flowRootSpan, hiddenBy, recordedParent, revealFlowPath, spanCategorySource, type Flow, type FlowDisclosure, type FlowEdge, type FlowEnding, type FlowLevel, type FlowNode, type FlowType } from "./trace-flow";
+import { buildFlow, discloseFlow, disconnectedRootIds, FLOW_COL, FLOW_ROW, FLOW_TYPE_LABEL, flowIntegrity, flowRelated, flowRootSpan, hiddenBy, recordedParent, revealFlowPath, spanCategorySource, type Flow, type FlowDisclosure, type FlowEdge, type FlowEnding, type FlowLevel, type FlowNode, type FlowType } from "./trace-flow";
 import { semanticInspector } from "./span-inspector-view";
 import { queuePersistenceRelations, semanticLabel, toolRelations, type Relation } from "./span-semantics";
 import { DRAG_THRESHOLD, centreOn, clampPan, fitView, panBy, viewBoxOf, zoomAt, type PanZoom } from "./viewbox";
@@ -30,6 +30,9 @@ export interface KnowledgeGraphDeps {
   openNote(id: string): void;
   showTraceInspector?(): void;
   setTraceInspector?(panel: HTMLElement | null): void;
+  /** Graph-owned discovery and durable-history companions; never another workspace page. */
+  browseTraces?(): void;
+  browseDurableHistory?(): void;
 }
 
 const FLOW_TYPES: FlowType[] = ["input", "prompt", "agent", "llm", "tool", "result", "memory", "other"];
@@ -497,6 +500,7 @@ export function createKnowledgeGraph(deps: KnowledgeGraphDeps) {
       const st = stage(lineage, backdrop, flow, !!tracePane);
       body.append(st);
       root.append(body);
+      controls.append(exploreMenu());
       mountHead(root, meta, controls);
       host.replaceChildren(root);
       restoreHeaderFocus(headerFocus, inputSelection);
@@ -704,9 +708,23 @@ export function createKnowledgeGraph(deps: KnowledgeGraphDeps) {
       try { source ? localStorage.setItem(TRACE_SOURCE_KEY, source) : localStorage.removeItem(TRACE_SOURCE_KEY); } catch { /* storage unavailable */ }
       draw();
     });
-    const note = el("p", "Retained trajectory history needs the trajectory gateway; its status is under View → Executions.", "kg-gateway-note");
+    const note = el("p", "Durable trajectory history requires an authorized gateway. Open Graph → Durable history to check availability; an HTTP 404 does not provide recorded events.", "kg-gateway-note");
     wrap.append(p, src, note); details.append(wrap);
     return details;
+  }
+
+  /** Keep discovery available in both the graph overview and open trace mode. */
+  function exploreMenu() {
+    const explore = el("details", "", "kg-explore-menu");
+    const summary = el("summary", "Explore", "btn ghost");
+    summary.title = "Find traces or inspect authenticated durable history";
+    summary.dataset.headerFocus = "explore";
+    explore.append(summary);
+    const options = el("div", "", "kg-explore-options");
+    if (deps.browseTraces) options.append(btn("Find traces", () => { explore.open = false; deps.browseTraces!(); }));
+    if (deps.browseDurableHistory) options.append(btn("Durable history", () => { explore.open = false; deps.browseDurableHistory!(); }));
+    explore.append(options);
+    return explore;
   }
 
   function toolbar() {
@@ -748,6 +766,7 @@ export function createKnowledgeGraph(deps: KnowledgeGraphDeps) {
     refresh.disabled = sessionsRefreshing || !!loading;
     refresh.title = "Reload Loom sessions and their conversation history; not a live execution feed.";
     bar.append(q, legend, sessionPicker, refresh, reload);
+    bar.append(exploreMenu());
     if (deps.loadHawkSessions && deps.loadHawkSession) bar.append(hawkPanel());
     return bar;
   }
@@ -955,8 +974,15 @@ export function createKnowledgeGraph(deps: KnowledgeGraphDeps) {
             const lift = Math.max(70, Math.abs(q.x - p.x) / 3);
             d = `M${p.x} ${p.y} C${p.x} ${Math.min(p.y, q.y) - lift} ${q.x} ${Math.min(p.y, q.y) - lift} ${q.x} ${q.y}`;
           } else if (p.y !== q.y) {
-            const tx = p.x + 44, r = 14, dir = q.y > p.y ? 1 : -1;
-            d = `M${p.x} ${p.y} H${tx - r} Q${tx} ${p.y} ${tx} ${p.y + dir * r} V${q.y - dir * r} Q${tx} ${q.y} ${tx + r} ${q.y} H${q.x}`;
+            // Recorded ancestry is a direct, continuous relationship, not
+            // the shared vertical "metro" elbow that looks like a cut wire.
+            if (e.rel === "contains") {
+              const bend = Math.max(36, Math.min(130, Math.abs(q.x - p.x) / 2));
+              d = `M${p.x} ${p.y} C${p.x + bend} ${p.y} ${q.x - bend} ${q.y} ${q.x} ${q.y}`;
+            } else {
+              const tx = p.x + 44, r = 14, dir = q.y > p.y ? 1 : -1;
+              d = `M${p.x} ${p.y} H${tx - r} Q${tx} ${p.y} ${tx} ${p.y + dir * r} V${q.y - dir * r} Q${tx} ${q.y} ${tx + r} ${q.y} H${q.x}`;
+            }
           }
           const index = activeEdges.get(edgeKey(e));
           const path = svgNode("path", {
@@ -1504,6 +1530,13 @@ export function createKnowledgeGraph(deps: KnowledgeGraphDeps) {
       if (root) fact("Started", formatTraceStart(root.start_time_us));
       fact("Span time sum", formatTraceSumDuration(recordedTraceDurationUs(data)));
       fact("Spans", (flow?.spans ?? 0).toLocaleString());
+      if (flow) {
+        const integrity = flowIntegrity(data, flow);
+        if (integrity.missingParents.length) fact("Missing recorded parents",
+          `${integrity.missingParents.length} spans refer to parent IDs absent from this loaded trace; no links invented`);
+        if (integrity.invalidAncestry.length) fact("Invalid recorded ancestry",
+          `${integrity.invalidAncestry.length} self/cyclic or cycle-dependent parent links not drawn`);
+      }
       if (liveTraceRootOnly(data, source)) {
         fact("Trace completeness", "Incomplete — only the root span was returned; no child spans were recorded for this execution.");
       }

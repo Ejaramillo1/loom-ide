@@ -489,12 +489,20 @@ async function walk(vp, width, height) {
   if (!nh.title || !nh.tabs || !nh.actions || nh.graphHead || nh.crumbs) failures.push(`${vp}/12-notes-tab: header ${JSON.stringify(nh)}`);
   checks.push({ vp, step: '12-notes-tab', file: `shots-${vp}-12-notes-tab.png`, header: { height: 0, parts: nh }, stageHeight: 0, crumbs: nh.crumbs, scope: {} });
 
-  // Executions opens traces on Knowledge → Graph in place (no dialog), linked only by recorded index metadata.
-  const viewMenu = name => evaluate(`(() => { [...document.querySelectorAll('#app-menu .app-menu-trigger')].find(t => t.textContent.trim() === 'View')?.click();
-    const b = [...document.querySelectorAll('#app-menu [role="menuitemradio"]')].find(b => b.textContent.trim().startsWith('${name}')); b?.click(); return !!b; })()`);
-  if (!await viewMenu('Executions')) throw new Error('View → Executions menu item not found');
-  await waitFor(`!!document.getElementById('view-executions')?.checkVisibility() && !!document.querySelector('#trace-browser-rows tr')`, 'Executions index rows', 120000).catch(async (e) => {
-    throw new Error(`${e.message}: ${await evaluate(`JSON.stringify({ status: document.getElementById('trace-browser-status')?.textContent, empty: document.getElementById('trace-browser-empty')?.textContent, ipc: [...new Set(window.__ipcLog ?? [])] })`)}`);
+  // Executions is retired as a route. All its trace features open under Graph → Explore.
+  const openDiscovery = async () => {
+    await evaluate(`document.querySelector('#knowledge-tabs [data-tab="graph"]')?.click()`);
+    await waitFor(`!!document.querySelector('.kg-explore-menu > summary')`, 'Graph Explore menu');
+    await evaluate(`document.querySelector('.kg-explore-menu > summary')?.click()`);
+    await evaluate(`[...document.querySelectorAll('.kg-explore-options button')].find(b => b.textContent === 'Find traces')?.click()`);
+    await waitFor(`!!document.getElementById('graph-browser')?.checkVisibility()`, 'Graph trace discovery drawer');
+  };
+  if (await evaluate(`document.querySelector('[data-workspace-mode="executions"]') !== null || document.getElementById('view-executions') !== null`)) {
+    failures.push(`${vp}/13-graph: retired Executions route is still present`);
+  }
+  await openDiscovery();
+  await waitFor(`!!document.querySelector('#trace-browser-rows tr')`, 'Graph trace index rows', 120000).catch(async (e) => {
+    throw new Error(`${e.message}: ${await evaluate(`JSON.stringify({ status: document.getElementById('trace-browser-status')?.textContent, empty: document.getElementById('trace-browser-empty')?.textContent })`)}`);
   });
   await evaluate(`(() => { const s = document.getElementById('trace-browser-search'); s.value = ${JSON.stringify(richest.id)}; s.dispatchEvent(new Event('input', { bubbles: true })); })()`);
   await waitFor(`[...document.querySelectorAll('#trace-browser-rows .trace-row-id')].some(e => e.textContent === ${JSON.stringify(richest.id)})`, 'searched trace row');
@@ -514,9 +522,8 @@ async function walk(vp, width, height) {
   await capture(vp, '13-executions-row', { flow: true });
 
   // A typed ID that the index holds gets its recorded lineage through the exact-ID lookup (case-insensitive).
-  await viewMenu('Executions');
-  await waitFor(`!!document.getElementById('view-executions')?.checkVisibility()`, 'Executions for typed ID');
-  await evaluate(`(() => { document.getElementById('executions-trace-id').value = ${JSON.stringify(` ${richest.id.toUpperCase()} `)}; document.getElementById('executions-trace-form').requestSubmit(); })()`);
+  await openDiscovery();
+  await evaluate(`(() => { document.getElementById('graph-trace-id').value = ${JSON.stringify(` ${richest.id.toUpperCase()} `)}; document.getElementById('graph-trace-form').requestSubmit(); })()`);
   await waitFor(`!!document.getElementById('view-knowledge')?.checkVisibility() && !!${node('session', session)} && document.querySelectorAll('.kg-graph .kg-edge[data-kind="recorded"]').length === 1`, 'typed indexed ID with its recorded session');
   const typedOpen = await evaluate(`({ dialog: !!document.getElementById('trace-dialog')?.open, rail: [...document.querySelectorAll('.kg-graph .kg-node')].map(n => n.dataset.kind), recorded: document.querySelectorAll('.kg-graph .kg-edge[data-kind="recorded"]').length })`);
   if (typedOpen.dialog || !typedOpen.rail.includes('session') || typedOpen.recorded !== 1) failures.push(`${vp}/13b-executions-typed-id: ${JSON.stringify(typedOpen)}`);
@@ -524,9 +531,8 @@ async function walk(vp, width, height) {
 
   // An ID the index does not hold has no recorded association: the trace stands alone, with no rail node or edge.
   const stray = 'ffffffffffffffffffffffffffffffff';
-  await viewMenu('Executions');
-  await waitFor(`!!document.getElementById('view-executions')?.checkVisibility()`, 'Executions again');
-  await evaluate(`(() => { document.getElementById('executions-trace-id').value = '${stray}'; document.getElementById('executions-trace-form').requestSubmit(); })()`);
+  await openDiscovery();
+  await evaluate(`(() => { document.getElementById('graph-trace-id').value = '${stray}'; document.getElementById('graph-trace-form').requestSubmit(); })()`);
   await waitFor(`!!document.getElementById('view-knowledge')?.checkVisibility() && (document.querySelector('.kg-graph .kg-trace-node')?.getAttribute('aria-label') ?? '').includes('${stray.slice(0, 12)}')`, 'submitted ID on the graph');
   await sleep(600);
   const idOpen = await evaluate(`({ dialog: !!document.getElementById('trace-dialog')?.open, nodes: document.querySelectorAll('.kg-graph .kg-node:not(.kg-trace-node)').length, traces: document.querySelectorAll('.kg-graph .kg-trace-node').length, edges: document.querySelectorAll('.kg-graph .kg-edge').length, text: document.querySelector('.kg-stage')?.textContent.slice(0, 160) })`);
@@ -535,7 +541,16 @@ async function walk(vp, width, height) {
   await capture(vp, '14-executions-id-unindexed', { flow: true });
   const idRef = await evaluate(refFact);
   if (idRef !== null && idRef !== 'Unknown: not in the imported index') failures.push(`${vp}/14-executions-id: experiment reference ${JSON.stringify(idRef)}`);
-  console.log(`${vp} executions id experiment reference: ${idRef}`);
+  console.log(`${vp} graph exact ID experiment reference: ${idRef}`);
+  // Durable histories remain a separate evidence type, located within Graph.
+  await evaluate(`document.querySelector('#knowledge-tabs [data-tab="graph"]')?.click()`);
+  await waitFor(`!!document.querySelector('.kg-explore-menu > summary')`, 'Graph durable history menu');
+  await evaluate(`document.querySelector('.kg-explore-menu > summary')?.click()`);
+  await evaluate(`[...document.querySelectorAll('.kg-explore-options button')].find(b => b.textContent === 'Durable history')?.click()`);
+  await waitFor(`!!document.getElementById('graph-history')?.checkVisibility() && !!document.getElementById('knowledge-content')?.hidden`, 'durable evidence occupies the Graph workspace');
+  await capture(vp, '15-graph-durable-history', { flow: false });
+  await evaluate(`document.getElementById('graph-history-close')?.click()`);
+  await waitFor(`!!document.getElementById('graph-history')?.hidden && !document.getElementById('knowledge-content')?.hidden`, 'return from durable history to Graph');
 }
 try {
   await command('Runtime.enable');
