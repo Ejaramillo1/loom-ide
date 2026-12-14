@@ -1,13 +1,16 @@
 // Own every process/profile used by the smoke; never reuse a personal browser.
-import { spawn, execFileSync } from 'node:child_process';
+import { spawn, execSync, execFileSync } from 'node:child_process';
 import { access, mkdtemp, readFile, rm } from 'node:fs/promises';
 import { constants } from 'node:fs';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-export async function startBrowser() {
-  execFileSync('npm', ['run', 'build'], { stdio: 'pipe', maxBuffer: 8 * 1024 * 1024 });
+const WINDOWS = process.platform === 'win32';
+
+export async function startBrowser({ skipBuild = false, preserveProfile = false } = {}) {
+  // execSync runs through a shell, which Windows needs for the npm .cmd shim.
+  if (!skipBuild) execSync('npm run build', { stdio: 'pipe', maxBuffer: 8 * 1024 * 1024 });
   const profile = await mkdtemp(join(tmpdir(), 'loom-babylon-smoke-'));
   const children = [];
   const connections = [];
@@ -16,11 +19,13 @@ export async function startBrowser() {
     for (const { ws } of connections) ws.close();
     for (const child of children) {
       if (child.exitCode !== null) continue;
-      child.kill('SIGTERM');
+      if (WINDOWS && preserveProfile) {
+        execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', `Stop-Process -Id ${child.pid}`]);
+      } else child.kill('SIGTERM');
       await Promise.race([new Promise(resolve => child.once('exit', resolve)), new Promise(resolve => setTimeout(resolve, 2000))]);
-      if (child.exitCode === null) child.kill('SIGKILL');
+      if (child.exitCode === null && !(WINDOWS && preserveProfile)) child.kill('SIGKILL');
     }
-    await rm(profile, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+    if (!preserveProfile) await rm(profile, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
   };
   const connect = async (url, onEvent = () => {}) => {
     const ws = new WebSocket(url);
@@ -67,7 +72,13 @@ export async function startBrowser() {
     launch(process.execPath, ['node_modules/vite/bin/vite.js', 'preview', '--host', '127.0.0.1', '--port', String(port), '--strictPort']);
     await waitFor(async () => (await fetch(base, { signal: AbortSignal.timeout(1000) })).ok);
     let chrome;
-    for (const file of [process.env.CHROMIUM_BIN, '/snap/chromium/current/usr/lib/chromium-browser/chrome', '/usr/bin/chromium', '/usr/bin/google-chrome', '/snap/bin/chromium'].filter(Boolean)) {
+    const windowsBrowsers = WINDOWS ? [
+      `${process.env['ProgramFiles']}\\Google\\Chrome\\Application\\chrome.exe`,
+      `${process.env['ProgramFiles(x86)']}\\Google\\Chrome\\Application\\chrome.exe`,
+      `${process.env['ProgramFiles(x86)']}\\Microsoft\\Edge\\Application\\msedge.exe`,
+      `${process.env['ProgramFiles']}\\Microsoft\\Edge\\Application\\msedge.exe`,
+    ] : [];
+    for (const file of [process.env.CHROMIUM_BIN, '/snap/chromium/current/usr/lib/chromium-browser/chrome', '/usr/bin/chromium', '/usr/bin/google-chrome', '/snap/bin/chromium', ...windowsBrowsers].filter(Boolean)) {
       try { await access(file, constants.X_OK); chrome = file; break; } catch { /* next installed browser */ }
     }
     if (!chrome) throw new Error('Chromium is required for the Babylon smoke (or set CHROMIUM_BIN).');

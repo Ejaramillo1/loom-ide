@@ -300,3 +300,15 @@ The message log scrolls inside the panel while the composer stays pinned at the
 bottom; the panel height no longer grows or shrinks with reply length. The
 sphere keeps its 260px minimum. Browser smoke now asserts the panel reaches the
 bottom and that its height stays fixed while the log scrolls.
+
+## Knowledge graph project scope
+
+Selecting a trace project enters a project-only graph. Rust reads the complete
+cached import index and returns recorded groups in pages of 100 (maximum 200
+per request), independently of the overview's 1,500-group cap. The scoped
+graph does not fold sessions into "+N more"; "Load more groups" exposes the
+remaining groups. It shows only entities recorded in that project, and trace
+lists keep the project filter even for agents or sessions shared across
+projects. "All projects" restores the overview; returning from a trace keeps
+the project scope. Readable minimum zoom and the loopback trace source are
+unchanged.

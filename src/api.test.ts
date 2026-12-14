@@ -417,14 +417,14 @@ describe("browser Loom response contract", () => {
     vi.stubGlobal("fetch", fetchMock);
     await expect(askLoom(" ")).rejects.toThrow(/Enter a message/);
     expect(fetchMock).not.toHaveBeenCalled();
-    await expect(askLoom("Question", undefined, undefined, undefined, undefined, undefined, null, null)).rejects.toThrow(/empty response/);
+    await expect(askLoom("Question", "existing", undefined, undefined, undefined, undefined, null, null)).rejects.toThrow(/empty response/);
   });
 
   it("re-reads browser work policy before a fallback dispatch", async () => {
     const fetchMock = vi.fn(async () => new Response(JSON.stringify({ text: "ok" }), { status: 200 }));
     vi.stubGlobal("fetch", fetchMock);
     const work = await addWorkItem("Original work");
-    const send = () => askLoom("Question", undefined, undefined, undefined, undefined, undefined, work.id, work.intent_id);
+    const send = () => askLoom("Question", "existing", undefined, undefined, undefined, undefined, work.id, work.intent_id);
     await send();
     await setWorkAutonomy(work.id, "manual");
     await expect(send()).rejects.toThrow(/Manual autonomy/);
