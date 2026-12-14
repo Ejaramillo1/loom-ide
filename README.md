@@ -1,24 +1,38 @@
 # Loom — Living Workbench + Human-Centered Development Environment
 
-A hobby project merging **Living Workbench's visual workspace**, the
-**Human-Centered Development Environment's work and file tools**, and a new
-**Unity spatial workbench**. The goal is to preserve what we like about each and
-bring them together into one evolving experience.
+Loom IDE is a desktop application built with Tauri: it installs and runs as a
+native program, with its own window, local files, locally stored tokens, and
+local migration state. Its architecture is client–server — the interface and
+the 3D scene live in the desktop app, while agents, sessions, and traces live
+in the Loom server it connects to. Without that server running, the app still
+opens, but in a degraded mode.
 
-All three surfaces are active and live in this repository:
+A hobby project merging **Living Workbench's visual workspace** and the
+**Human-Centered Development Environment's work and file tools** into one
+desktop application, with a **Babylon.js spatial workbench** scene. The goal
+is to preserve what we like about each and bring them together into one
+evolving experience. The earlier **Unity spatial workbench** remains in this
+repository as a legacy surface; it is no longer the current architecture.
+
+The surfaces live in this repository:
 
 | Interface | Source | What it contributes |
 |---|---|---|
 | Living Workbench | `native-app/` — Rust, eframe/egui | Sphere, Dark/White appearance, conversation, knowledge graph, local notes, review bell, Canvas and bottom navigation |
-| Human-Centered Development Environment | `src/` + `src-tauri/` — TypeScript/CSS, Rust, Tauri 2 | File/Edit/View/Help menus, workspace files and editing, structured work/intents, sessions, agents, workflows and artifacts |
-| Resolute Spatial Workbench | `unity-memory-palace/` — Unity 6, URP, C# | A game-like workbench with ambient movement, spatial tools/workpieces and memories stored on objects |
+| Human-Centered Development Environment | `src/` + `src-tauri/` — TypeScript/CSS, Rust, Tauri 2 | File/Edit/View/Help menus, workspace files and editing, structured work/intents, sessions, agents, workflows, artifacts and the Babylon.js spatial workbench scene |
+| Resolute Spatial Workbench (legacy) | `unity-memory-palace/` — Unity 6, URP, C# | The earlier game-like workbench with ambient movement, spatial tools/workpieces and memories stored on objects; retained for reference, opt-in only |
 
 **The merge is ongoing.** Tauri and Living Workbench have normal application
-windows. Unity can also run in Tauri’s Spatial tab through a locally built WebGL player. Spatial notes use the default Living Workbench vault; other state and Loom integrations remain partial. Shared
+windows. Tauri’s Spatial tab runs the Babylon.js scene by default; the legacy
+Unity player can still be selected with `?player=unity` through a locally
+built WebGL player. Spatial notes use the default Living Workbench vault; other state and Loom integrations remain partial. Shared
 appearance and read-only record discovery do not imply a unified database or
 agent runtime.
 
 ## Latest additions and modifications
+
+Entries that mention Unity describe the legacy player; the Spatial tab now
+runs the Babylon.js scene by default.
 
 - **Unity startup:** Spatial shows a pulsing sphere while the WebGL player loads, with reduced-motion support. The loading screen disappears only when Unity finishes initializing; a failure offers Retry. The canvas fills its available space without the generated player's fixed 960 × 600 container.
 - **Simpler controls:** Spatial uses Unity's own title. Work creation lives in the Work view, and Experiment has one New experiment button. Conversation opens the shared pane; Context remains a tab and a View menu action. The decorative Experiment sphere is removed; local activity is described in the Loom status tooltip.
@@ -109,7 +123,11 @@ record actual viewport dimensions, which take precedence over filenames.
 
 See [the Workbench README](native-app/README.md) for vault and preview details.
 
-### Resolute Spatial Workbench (Unity)
+### Resolute Spatial Workbench (Unity, legacy)
+
+The Unity workbench is retained for reference and opt-in use
+(`?player=unity` or standalone). The current spatial scene is the Babylon.js
+workbench in the Tauri app.
 
 - **ResoluteWorkbench scene:** a spatial interpretation of the workbench, not a
   separate source of truth. Runtime geometry is deliberately generated from one
@@ -154,6 +172,13 @@ verification commands.
 - **Context:** local experiment decisions awaiting attention, plus server session,
   agent, tool, model/provider, configuration, storage and artifact statistics when
   available. The unsupported Collaboration section is no longer present.
+- **Imported traces:** in Knowledge → Graph → Sources, enter an imported archive
+  directory containing `traces.jsonl` and choose **Save imported archive**.
+  The app copies the archive and any `manifest.json` into its own data directory,
+  selects `archive` for trace details, and leaves the original unchanged. Saving
+  the same archive again is safe, and interrupted copies are retained when a
+  retry creates a fresh attempt. A different saved archive is not overwritten.
+  This is recorded history, not a live trace feed.
 
 The shell has header/main/footer rows and intentional scroll regions. At 1440px
 and above the supporting pane can be inline; below that it becomes a drawer.
@@ -343,7 +368,7 @@ loom-ide-tauri/
 ├── native-app/                  # active Rust/eframe Living Workbench
 │   ├── src/                     # vault, graph, Canvas, files, work overview, chat
 │   └── README.md
-├── unity-memory-palace/         # Unity 6 URP Resolute Spatial Workbench
+├── unity-memory-palace/         # Unity 6 URP Resolute Spatial Workbench (legacy)
 │   ├── Assets/Loom/             # runtime interaction and palette logic
 │   ├── Assets/Scenes/           # ResoluteWorkbench scene
 │   └── README.md
@@ -354,7 +379,7 @@ loom-ide-tauri/
 
 The older Obsidian-style build prompt is retained as
 [historical design material](docs/05-craft-anything-build-prompt.md). It does not
-replace the active three-surface architecture described here.
+replace the architecture described here.
 
 ## License
 
