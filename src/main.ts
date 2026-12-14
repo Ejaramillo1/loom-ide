@@ -177,7 +177,7 @@ import { installTraceBrowser, liveTraceRootOnly } from "./trace-browser";
 import { recordedUserRequest } from "./recorded-prompt";
 import { createKnowledgeGraph } from "./knowledge-graph-view";
 import { sessionCostTotal, sessionLabel } from "./session-conversation";
-import { installLocalProjects } from "./local-projects";
+import { activeLocalProjectName, installLocalProjects } from "./local-projects";
 import type { ImportedTrace } from "./api";
 import { getHawkRecordedSession, importedTraceOverview, importedTraceProject, listHawkRecordedSessions, listImportedTraces, lookupSessionLineage } from "./api";
 
@@ -6358,6 +6358,9 @@ function buildChatContext(owner = captureExecutionOwner()): Record<string, strin
   }
   if (selectedSessionId) context.session_id = selectedSessionId;
   if (selectedAgentId) context.agent_id = selectedAgentId;
+  // Loom files this request's trace under the active project.
+  const project = activeLocalProjectName();
+  if (project) context.project = project;
   return Object.keys(context).length > 0 ? context : undefined;
 }
 
