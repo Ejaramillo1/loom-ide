@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import type { HistoryMessage, Trace, TraceSpan } from "./api";
-import { buildFlow, classifySpan, discloseFlow, disconnectedRootIds, flowRelated, flowRootSpan, hiddenBy, recordedParent, revealFlowPath, spanCategorySource } from "./trace-flow";
+import { buildFlow, classifySpan, discloseFlow, disconnectedRootIds, flowIntegrity, flowRelated, flowRootSpan, hiddenBy, recordedParent, revealFlowPath, spanCategorySource } from "./trace-flow";
 import { conversationTurns, historyExtras, prettyJson, sessionCostTotal, sessionLabel, toolCallFacts, toolResultView, turnCostLabel } from "./session-conversation";
 
 let t = 0;
@@ -207,6 +207,27 @@ describe("buildFlow", () => {
       for (const id of ["cycle-tail", "cycle-a", "cycle-b", "self-tail", "self", "orphan"]) expect(flow.parents.get(id)).toBeUndefined();
       expect(flow.parents.get("orphan-child")).toBe("orphan");
     }
+  });
+
+  it("reports true missing parents and invalid ancestry independent of layout and disclosure", () => {
+    const root = span("root", "", "agent.chat");
+    const child = span("child", "root", "llm.completion");
+    const orphan = span("orphan", "not-recorded", "tool.execute");
+    const a = span("a", "b", "agent.chat");
+    const b = span("b", "a", "llm.completion");
+    const self = span("self", "self", "tool.execute");
+    const tail = span("tail", "a", "tool.execute");
+    const data = trace([root, child, orphan, a, b, self, tail]);
+    const flow = buildFlow(data, new Set(), "all");
+    const integrity = flowIntegrity(data, flow);
+    expect(integrity.missingParents).toEqual(["orphan"]);
+    expect(integrity.invalidAncestry).toEqual(["a", "b", "self", "tail"]);
+    expect(integrity.missingParents).not.toContain("child");
+    // The same raw trace has the same integrity regardless of visible nodes.
+    const filtered = discloseFlow(flow, flow.start!, new Set(), false).flow;
+    expect(flowIntegrity(data, filtered)).toEqual(integrity);
+    const separateRoot = { ...trace([child]), root_span: root };
+    expect(flowIntegrity(separateRoot, buildFlow(separateRoot))).toEqual({ missingParents: [], invalidAncestry: [] });
   });
 
   it("distinguishes recorded empty input and output from missing attributes", () => {
