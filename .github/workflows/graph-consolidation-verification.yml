@@ -1,0 +1,24 @@
+name: Graph consolidation verification
+on:
+  push:
+    branches: [feat/graph-only-execution-exploration]
+jobs:
+  frontend:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: npm run build
+      - run: npm test
+      - name: Browser smoke with synthetic trace (no backend)
+        run: node scripts/graph-consolidation-smoke.mjs graph-consolidation-smoke
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: graph-consolidation-screenshots
+          path: graph-consolidation-smoke/*.png
+          if-no-files-found: ignore
