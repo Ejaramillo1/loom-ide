@@ -15,6 +15,9 @@ export interface ExecNode {
   start: number;
   end: number;
   parent?: string;
+  /** Unresolved recorded parent: never fabricate a connection. */
+  parentIssue?: "missing" | "self" | "cycle";
+  recordedParent?: string;
   /** Source record ids this node stands for. */
   records: string[];
   /** Descendant count; a node with any can be collapsed. */
@@ -80,6 +83,8 @@ export function projectSpans(trace: Trace, collapsed: ReadonlySet<string> = new 
     nodes.push({
       id: s.id, label: s.name || "(unnamed span)", kind: failed(s.status) ? "error" : "span",
       start, end: Math.max(start, (s.end_time_us ?? s.start_time_us) - t0), parent,
+      recordedParent: s.parent_id || undefined,
+      parentIssue: parent || !s.parent_id ? undefined : s.parent_id === s.id ? "self" : byId.has(s.parent_id) ? "cycle" : "missing",
       records: [s.id], descendants, collapsed: isCollapsed, inherited: false, status: s.status,
     });
     if (parent) edges.push({ from: parent, to: s.id, kind: "child" });
@@ -182,11 +187,54 @@ export interface GraphLayout { placed: PlacedNode[]; width: number; height: numb
 export const NODE_H = 34, ROW_GAP = 18, NODE_MIN_W = 132, PAD = 24;
 
 /**
+ * Trace-only hierarchy: graph depth is established exclusively by recorded
+ * parent links, never by timestamps. Leaf slots follow the recording order
+ * preserved by projectSpans; parents are centered over their visible children.
+ * Disconnected roots remain independent with no fabricated joining edges.
+ */
+export function layoutSpanHierarchy(graph: ExecGraph): GraphLayout {
+  const COL = 224, LEAF = 56, NODE_W = 194, LEFT = 30, TOP = 18;
+  const children = new Map<string, ExecNode[]>();
+  const ids = new Set(graph.nodes.map((n) => n.id));
+  const roots: ExecNode[] = [];
+  for (const n of graph.nodes) {
+    if (n.parent && ids.has(n.parent)) {
+      const siblings = children.get(n.parent) ?? [];
+      siblings.push(n);
+      children.set(n.parent, siblings);
+    } else roots.push(n);
+  }
+  const placed: PlacedNode[] = [];
+  const visiting = new Set<string>();
+  let leaf = 0, maxDepth = 0;
+  const walk = (n: ExecNode, depth: number): number => {
+    // Defensive only: malformed graph projection must not hang the UI.
+    if (visiting.has(n.id)) return TOP + leaf++ * LEAF;
+    visiting.add(n.id);
+    maxDepth = Math.max(maxDepth, depth);
+    const kids = children.get(n.id) ?? [];
+    const childYs = kids.map((c) => walk(c, depth + 1));
+    const y = childYs.length ? (childYs[0] + childYs[childYs.length - 1]) / 2 : TOP + leaf++ * LEAF;
+    placed.push({ node: n, x: LEFT + depth * COL, y, w: NODE_W, row: Math.round((y - TOP) / LEAF) });
+    visiting.delete(n.id);
+    return y;
+  };
+  for (const root of roots) walk(root, 0);
+  return {
+    placed,
+    width: LEFT * 2 + maxDepth * COL + NODE_W,
+    height: TOP * 2 + Math.max(leaf, 1) * LEAF,
+    pxPerUnit: 0, // no time axis exists in a parent/child view
+  };
+}
+
+/**
  * Chronological lane packing. x follows the axis; each node takes the first
  * row at or below its parent's next row where it overlaps nothing, so
  * concurrent work lands in separate lanes and sequential work shares one.
  */
 export function layoutGraph(graph: ExecGraph, targetWidth = 900): GraphLayout {
+  if (graph.axis === "time") return layoutSpanHierarchy(graph);
   const extent = Math.max(1, ...graph.nodes.map((n) => n.end));
   const pxPerUnit = graph.axis === "sequence" ? NODE_MIN_W + 12 : Math.max(targetWidth - PAD * 2, 200) / extent;
   const rows: [number, number][][] = [];
