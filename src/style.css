@@ -4533,6 +4533,37 @@ body.spatial-context .scene[data-mode="spatial"] #right-col .attention-panel {
 .exec-tick-label { fill: var(--muted); font-size: 11px; font-variant-numeric: tabular-nums; }
 .exec-edge { fill: none; stroke: var(--line); stroke-width: 1.25; }
 .exec-edge-sequence { stroke-dasharray: 3 3; }
+/* Trace Inspector: hierarchy is a parent-linked node map, never a waterfall.
+   Sequence-based trajectory graphs continue to use the bar renderer below. */
+.exec-hierarchy-edge {
+  fill: none; stroke: var(--muted); stroke-opacity: .50; stroke-width: 1.25;
+  stroke-linecap: round; pointer-events: none;
+}
+.exec-hierarchy-edge.exec-link-active { stroke: var(--agent); stroke-opacity: .9; stroke-width: 2; }
+.exec-hierarchy-edge.exec-link-dim { stroke-opacity: .18; }
+.exec-hierarchy-node { cursor: pointer; outline: none; transition: opacity 120ms ease; }
+.exec-hierarchy-node.exec-dim { opacity: .80; }
+.exec-hierarchy-halo { fill: var(--agent); fill-opacity: .12; stroke: none; }
+.exec-hierarchy-dot { fill: var(--agent); stroke: var(--surface); stroke-width: 2; }
+.exec-hierarchy-node[data-kind="error"] .exec-hierarchy-halo { fill: var(--danger); }
+.exec-hierarchy-node[data-kind="error"] .exec-hierarchy-dot { fill: var(--danger); }
+.exec-hierarchy-node[data-parent-issue] .exec-hierarchy-dot { stroke: var(--attention); stroke-width: 3; }
+.exec-hierarchy-node[data-parent-issue="cycle"] .exec-hierarchy-dot,
+.exec-hierarchy-node[data-parent-issue="self"] .exec-hierarchy-dot { stroke: var(--danger); }
+.exec-hierarchy-node.exec-selected .exec-hierarchy-halo { fill-opacity: .3; stroke: var(--agent); stroke-width: 1.25; }
+.exec-hierarchy-node:hover .exec-hierarchy-halo,
+.exec-hierarchy-node:focus-visible .exec-hierarchy-halo { stroke: var(--agent); stroke-width: 2; }
+.exec-hierarchy-label { fill: var(--ink); font-size: 12px; font-weight: 500; pointer-events: none; }
+.exec-hierarchy-meta { fill: var(--muted); font-size: 10px; pointer-events: none; }
+.exec-hierarchy-toggle { cursor: pointer; outline: none; }
+.exec-hierarchy-toggle circle { fill: var(--reading); stroke: var(--line); stroke-width: 1; }
+.exec-hierarchy-toggle text { fill: var(--ink); font-size: 10px; pointer-events: none; }
+.exec-hierarchy-toggle:hover circle, .exec-hierarchy-toggle:focus-visible circle {
+  stroke: var(--agent); stroke-width: 2;
+}
+@media (prefers-reduced-motion: reduce) {
+  .exec-hierarchy-node { transition: none; }
+}
 .exec-node { cursor: pointer; outline: none; }
 .exec-box { fill: var(--reading); stroke: var(--line); stroke-width: 1; }
 .exec-accent { fill: var(--muted); }
@@ -4563,12 +4594,7 @@ body.spatial-context .scene[data-mode="spatial"] #right-col .attention-panel {
 }
 .exec-pre:empty { display: none; }
 
-/* ---------- Executions view ---------- */
-.view-executions {
-  align-items: stretch; width: 100%; max-width: 1400px; margin: 0 auto; background: var(--reading);
-  border: 1px solid var(--line); border-radius: var(--radius-panel); box-shadow: var(--shadow-panel); overflow: auto;
-}
-.view-executions .knowledge-tools input { width: 14ch; }
+/* ---------- Graph durable trajectory detail (optional authenticated source) ---------- */
 .trajectory-layout { display: grid; grid-template-columns: 220px minmax(0, 1fr) minmax(260px, 340px); gap: 16px; padding: 4px 22px 22px; align-items: start; }
 .trajectory-layout h3 { font-size: 12px; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); margin: 10px 0 6px; }
 .trajectory-list { display: flex; flex-direction: column; gap: 4px; }
@@ -4934,8 +4960,14 @@ button.trace-facet:hover { background: var(--surface2); }
 .kg-flow-edge.kg-rel { opacity: 1; }
 .kg-flow-edge.kg-dim { opacity: 0.12; }
 .kg-flow-node.kg-dim { opacity: 0.28; }
-.kg-flow-edge.kg-backdrop { opacity: 0.12; }
-.kg-flow-node.kg-backdrop { opacity: 0.22; pointer-events: none; }
+/* Keep *recorded* connections legible even before their branch is opened.
+   Layout-only order edges remain faint: they do not establish causality. */
+.kg-flow-edge.kg-backdrop { opacity: 0.18; }
+.kg-flow-edge.kg-backdrop[data-rel="contains"] { opacity: 0.58; }
+.kg-flow-edge.kg-backdrop[data-rel="data"],
+.kg-flow-edge.kg-backdrop[data-rel="membership"] { opacity: 0.40; }
+.kg-flow-edge.kg-backdrop[data-rel="order"] { opacity: 0.12; }
+.kg-flow-node.kg-backdrop { opacity: 0.52; pointer-events: none; }
 .kg-flow-node, .kg-flow-edge { transition: opacity 140ms ease-out; }
 @media (prefers-reduced-motion: reduce) { .kg-flow-node, .kg-flow-edge { transition: none; } }
 .kg-flow-end circle { fill: var(--panel); stroke: var(--muted); stroke-width: 1.25; }
@@ -5022,4 +5054,44 @@ details.kg-sem-section > summary { cursor: pointer; font-size: 11px; text-transf
 @media (max-width: 900px) {
   .kg-flow-legend { max-width: calc(100% - 20px - var(--kg-dock-r, 0px)); }
   .kg-stage { height: clamp(300px, 60vh, 620px); }
+}
+
+
+/* Graph is the only execution-evidence destination. Its search drawer is
+   temporary; retained trajectory events replace the primary graph stage. */
+.view-knowledge { position: relative; }
+#graph-browser[hidden], #graph-history[hidden], #knowledge-content[hidden] { display: none !important; }
+.graph-companion { min-width: 0; background: var(--reading); color: var(--ink); }
+.graph-companion-heading { display: flex; align-items: start; justify-content: space-between; gap: 16px;
+  padding: 14px 20px 10px; border-bottom: 1px solid var(--line-subtle); }
+.graph-companion-heading h3 { font-size: 15px; font-weight: 600; margin: 0 0 4px; }
+.graph-companion-heading p { font-size: 12px; color: var(--muted); margin: 0; }
+.graph-companion-heading .btn { flex-shrink: 0; }
+#graph-browser { position: absolute; z-index: 30; top: 100px; right: 14px;
+  width: min(1050px, calc(100% - 28px)); max-height: min(70vh, 740px);
+  overflow: auto; overscroll-behavior: contain; border: 1px solid var(--line);
+  border-radius: var(--radius-panel); box-shadow: var(--shadow-panel); }
+.graph-trace-form { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 10px 20px; }
+.graph-trace-form label { font-size: 12px; color: var(--muted); }
+.graph-trace-form input { flex: 1 1 220px; min-width: 0; }
+#graph-history { flex: 1 1 auto; min-height: 0; overflow: auto; }
+#graph-history .trajectory-gateway { border: 0; padding: 8px 20px 20px; margin: 0; }
+#graph-history .trajectory-gateway > summary { cursor: pointer; font-size: 12px; color: var(--muted); }
+#graph-history .trajectory-layout { min-height: 420px; }
+.kg-explore-menu { position: relative; flex: 0 0 auto; }
+.kg-explore-menu > summary { cursor: pointer; list-style: none; user-select: none; }
+.kg-explore-menu > summary::-webkit-details-marker { display: none; }
+.kg-explore-options { position: absolute; right: 0; top: calc(100% + 7px); z-index: 35;
+  min-width: 180px; display: grid; gap: 2px; padding: 6px;
+  border: 1px solid var(--line); border-radius: var(--radius-control);
+  background: var(--reading); box-shadow: var(--shadow-panel); }
+.kg-explore-menu:not([open]) .kg-explore-options { display: none; }
+.kg-explore-options button { text-align: left; font-size: 12px; border-radius: var(--radius-control);
+  background: none; color: var(--ink); border: none; padding: 8px 10px; cursor: pointer; }
+.kg-explore-options button:hover, .kg-explore-options button:focus-visible { background: var(--warm); }
+@media (max-width: 700px) {
+  #graph-browser { top: 110px; left: 7px; right: 7px; width: calc(100% - 14px); max-height: 72vh; }
+  .graph-companion-heading { padding: 10px 12px; }
+  .graph-trace-form { padding: 10px 12px; }
+  #graph-history .trajectory-gateway { padding: 8px 12px; }
 }

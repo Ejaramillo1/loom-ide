@@ -170,20 +170,53 @@ import { collectLocalStorage, hydrate, installMirror } from "./workspace-sync";
 import { BACKEND_STATUS_EVENT, backendOfflinePill, backendOwnerNote, backendWantsRetry, type LoomBackendStatus } from "./backend-status";
 import { applyCodeTheme, createCodeEditor, languageForPath, setCodeLanguage, type CodeEditor } from "./monaco";
 import type { Trace } from "./api";
-import { classifySpanError, focusGraph, inspectSpan, projectSpans, type SpanTab } from "./execution-graph";
+import { classifySpanError, focusGraph, initialSpanCollapse, inspectSpan, projectSpans, type SpanTab } from "./execution-graph";
 import { createExecutionGraph, renderInspectorTabs } from "./execution-graph-view";
 import { installTrajectoryView } from "./trajectory-view";
 import { installTraceBrowser, liveTraceRootOnly } from "./trace-browser";
 import { recordedUserRequest } from "./recorded-prompt";
 import { createKnowledgeGraph } from "./knowledge-graph-view";
 import { sessionCostTotal, sessionLabel } from "./session-conversation";
-import { installLocalProjects } from "./local-projects";
+import { activeLocalProjectName, installLocalProjects } from "./local-projects";
 import type { ImportedTrace } from "./api";
 import { getHawkRecordedSession, importedTraceOverview, importedTraceProject, listHawkRecordedSessions, listImportedTraces, lookupSessionLineage } from "./api";
 
 let traceDialogGeneration = 0;
 let trajectoryView: ReturnType<typeof installTrajectoryView> | undefined;
 let traceBrowser: ReturnType<typeof installTraceBrowser> | undefined;
+/**
+ * Graph is the only recorded-execution destination. Discovery is a temporary
+ * browser drawer; authenticated durable history is an alternate evidence layer.
+ * No extra workspace mode or new backend is introduced.
+ */
+function closeGraphCompanion() {
+  const browser = document.getElementById("graph-browser");
+  const history = document.getElementById("graph-history");
+  const graph = document.getElementById("knowledge-content");
+  if (browser) browser.hidden = true;
+  if (history) history.hidden = true;
+  if (graph) graph.hidden = false;
+  trajectoryView?.stop();
+}
+function openGraphCompanion(which: "browse" | "history") {
+  if (mode !== "knowledge") setMode("knowledge");
+  knowledge?.showGraph();
+  closeGraphCompanion();
+  const browser = document.getElementById("graph-browser");
+  const history = document.getElementById("graph-history");
+  const graph = document.getElementById("knowledge-content");
+  if (browser) browser.hidden = which !== "browse";
+  if (history) history.hidden = which !== "history";
+  if (graph) graph.hidden = which === "history";
+  if (which === "browse") {
+    traceBrowser?.start();
+    document.getElementById("graph-trace-id")?.focus();
+  } else {
+    const project = (document.getElementById("trajectory-project") as HTMLInputElement | null)?.value.trim() || "loom";
+    void trajectoryView?.start(project);
+    document.getElementById("graph-history-close")?.focus();
+  }
+}
 /** Knowledge → Graph: notes plus recorded agents, sessions and imported traces. */
 const knowledgeGraph = createKnowledgeGraph({
   loadSessions: () => listSessions(),
@@ -197,6 +230,8 @@ const knowledgeGraph = createKnowledgeGraph({
   lookupLineage: (sessionIds) => lookupSessionLineage(sessionIds),
   openNote: (id) => { void knowledge?.openNote(id); },
   showTraceInspector: () => { if (mode === "knowledge") openRight("trace"); },
+  browseTraces: () => openGraphCompanion("browse"),
+  browseDurableHistory: () => openGraphCompanion("history"),
   setTraceInspector: (panel) => {
     const target = document.getElementById("inspector-trace");
     if (!target) return;
@@ -214,7 +249,7 @@ const knowledgeGraph = createKnowledgeGraph({
 // State
 // ---------------------------------------------------------------------------
 
-type Mode = "code" | "experiment" | "work" | "agents" | "artifacts" | "spatial" | "knowledge" | "feed" | "executions";
+type Mode = "code" | "experiment" | "work" | "agents" | "artifacts" | "spatial" | "knowledge" | "feed";
 
 type NoteKind = "design" | "scratch";
 type RightTab = "context" | "conversation" | "trace";
@@ -5555,14 +5590,21 @@ async function mountTraceExplorer(body: HTMLElement, traceId: string, source: st
 
   const spans = [...(trace.spans ?? [])];
   if (trace.root_span && !spans.some((s) => s.id === trace.root_span!.id)) spans.unshift(trace.root_span);
-  let collapsed = new Set<string>();
+  // Show roots and their immediate children on entry. Deeper branches are
+  // disclosed explicitly, rather than opening an unreadable full tree.
+  let collapsed = initialSpanCollapse(trace);
   let selected: string | null = null;
   let focus: string | null = null;
   let tab: SpanTab = "Summary";
   let refit = true;
   const SPAN_TABS: readonly SpanTab[] = ["Summary", "Attributes", "Timing", "Raw"];
   const graph = createExecutionGraph(host, {
-    onSelect(id) { selected = id; tab = "Summary"; draw(); },
+    onSelect(id) {
+      selected = id; tab = "Summary";
+      // A selected folded node reveals its immediate children in one step.
+      collapsed.delete(id);
+      draw();
+    },
     onToggle(id) { collapsed.has(id) ? collapsed.delete(id) : collapsed.add(id); draw(); },
     onToggleAll(collapse) {
       collapsed = collapse ? new Set(projectSpans(trace).nodes.filter((n) => n.descendants > 0).map((n) => n.id)) : new Set();
@@ -5575,7 +5617,7 @@ async function mountTraceExplorer(body: HTMLElement, traceId: string, source: st
     if (focus && !model.nodes.some((n) => n.id === focus)) focus = null;
     graph.update(focusGraph(model, focus), selected, {
       refit,
-      ...(model.duplicates.length ? { note: `${model.duplicates.length} duplicate span record${model.duplicates.length === 1 ? "" : "s"} ignored (first occurrence shown)` } : {}),
+      ...(model.duplicates.length ? { note: `${model.duplicates.length} duplicate span ID${model.duplicates.length === 1 ? "" : "s"} (first occurrence shown): ${model.duplicates.slice(0, 3).join(", ")}${model.duplicates.length > 3 ? "…" : ""}` } : {}),
     });
     refit = false;
     const span = spans.find((s) => s.id === selected);
@@ -6358,6 +6400,9 @@ function buildChatContext(owner = captureExecutionOwner()): Record<string, strin
   }
   if (selectedSessionId) context.session_id = selectedSessionId;
   if (selectedAgentId) context.agent_id = selectedAgentId;
+  // Loom files this request's trace under the active project.
+  const project = activeLocalProjectName();
+  if (project) context.project = project;
   return Object.keys(context).length > 0 ? context : undefined;
 }
 
@@ -6461,6 +6506,7 @@ function addChatMessage(
     traceBtn.textContent = "View trace ›";
     traceBtn.addEventListener("click", () => { void openTraceDialog(reply.trace_id as string); });
     msg.append(traceBtn);
+    if (live) knowledgeGraph.tracesChanged();
   }
 
   if (who === "loom" && live) {
@@ -6999,6 +7045,7 @@ function finishStream(
       const traceId = st.traceId;
       traceBtn.addEventListener("click", () => { void openTraceDialog(traceId); });
       st.msg.append(traceBtn);
+      knowledgeGraph.tracesChanged();
     }
     if (st.sessionId && !sessions.some((s) => s.id === st.sessionId)) {
       await refreshSessions();
@@ -8776,7 +8823,6 @@ const ALL_VIEWS: Mode[] = [
   "artifacts",
   "knowledge",
   "feed",
-  "executions",
 ];
 
 // The workspace destinations offered from the View menu. Spatial leads so
@@ -8806,7 +8852,7 @@ function layoutOrbitalNav() {
   nav.dataset.orbit = orbit.fits ? "ring" : "clamped";
 }
 
-const VIEW_MENU_MODES = ["spatial", "code", "experiment", "work", "agents", "knowledge", "executions"] as const;
+const VIEW_MENU_MODES = ["spatial", "code", "experiment", "work", "agents", "knowledge"] as const;
 
 let appMenu: ReturnType<typeof installAppMenu> | null = null;
 
@@ -9019,7 +9065,7 @@ function setMode(next: Mode) {
     closeMenus();
     return;
   }
-  const previousMode = mode;
+  if (mode === "knowledge" && next !== "knowledge") closeGraphCompanion();
   if (document.body.classList.contains("left-open")) closeLeftDrawer(false);
   if (mode === "spatial") spatialPane = { tab: rightTab, open: rightOpen };
   else otherPane = { tab: rightTab, open: rightOpen };
@@ -9037,9 +9083,6 @@ function setMode(next: Mode) {
   const search = document.querySelector<HTMLElement>(".search-wrap");
   if (search) $(next === "knowledge" ? "#knowledge-search-slot" : "#work-search-slot").append(search);
   if (next === "knowledge" || next === "spatial") { void knowledge?.refresh(); }
-  if (previousMode === "executions") trajectoryView?.stop();
-  if (next === "executions") traceBrowser?.start();
-  if (next === "executions") void trajectoryView?.start(($("#trajectory-project") as HTMLInputElement).value.trim());
   for (const id of ALL_VIEWS) {
     const el = document.getElementById(`view-${id}`);
     if (el) el.hidden = id !== next;
@@ -9285,7 +9328,7 @@ async function init() {
   knowledge = installKnowledge(() => setMode("knowledge"), (count, failed) => { pendingKnowledge = count; knowledgeFailed = failed; renderStatusPill(); }, refreshSpatialVault, (container) => { knowledgeEvidenceHost = container; renderEvidence(); }, (skillName) => {
     const owner = captureExecutionOwner();
     return trackUnaryExecution(owner, "Skill classification", () => classifySkill(skillName, owner.workId, owner.intentId));
-  }, (parent, notes, edges) => knowledgeGraph.render(parent, notes, edges));
+  }, (parent, notes, edges) => knowledgeGraph.render(parent, notes, edges), () => closeGraphCompanion());
   installSpatialWorkbench((object) => {
     switch (object) {
       case "Overview": setMode("spatial"); break;
@@ -9700,18 +9743,22 @@ async function init() {
   initAgentsView();
   initFeedView();
   trajectoryView = installTrajectoryView();
-  // Executions opens traces on Knowledge → Graph, in place; the chat reply button keeps its dialog.
+  // Both discovery and native durable trajectories belong to Knowledge → Graph.
+  // Preserve exact IDs and trace source; do not create an inferred graph link.
   const openOnGraph = (id: string, source: string, recorded?: ImportedTrace) => {
-    knowledgeGraph.openRecordedTrace(id, source, recorded);
+    closeGraphCompanion();
     if (knowledge?.showGraph) knowledge.showGraph(); else setMode("knowledge");
+    knowledgeGraph.openRecordedTrace(id, source, recorded);
     openRight("trace");
   };
   traceBrowser = installTraceBrowser(openOnGraph);
-  $("#executions-trace-form").addEventListener("submit", (ev) => {
+  $("#graph-trace-form").addEventListener("submit", (ev) => {
     ev.preventDefault();
-    const id = ($("#executions-trace-id") as HTMLInputElement).value.trim();
+    const id = ($("#graph-trace-id") as HTMLInputElement).value.trim();
     if (id) openOnGraph(id, traceBrowser?.source() ?? "");
   });
+  $("#graph-browser-close").addEventListener("click", closeGraphCompanion);
+  $("#graph-history-close").addEventListener("click", closeGraphCompanion);
 
   // Continuous re-probe while offline (§2.2.3): the connection state
   // revalidates itself every 10 s instead of staying stale. The one-shot
