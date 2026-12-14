@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { ImportedTrace, ImportedTracePage, ImportedTraceQuery, Session, Trace, TraceSpan } from "./api";
-import { describeIndexError, exactIndexedTrace, experimentReference, formatIndexedTraceDuration, formatRecordedDuration, formatTraceDuration, formatTraceNodeDuration, formatTraceSumDuration, linkSessions, liveTraceSessionId, lookupIndexedTrace, normalizeTraceSource, recordedTraceDurationUs, recordedTraceScope } from "./trace-browser";
+import { describeIndexError, exactIndexedTrace, experimentReference, formatIndexedTraceDuration, formatRecordedDuration, formatTraceDuration, formatTraceNodeDuration, formatTraceSumDuration, linkSessions, liveTraceRootOnly, liveTraceSessionId, lookupIndexedTrace, normalizeTraceSource, recordedTraceDurationUs, recordedTraceScope } from "./trace-browser";
 
 const indexed = (o: Partial<ImportedTrace>): ImportedTrace => ({ trace_id: "t", root_name: "", start_us: 0, duration_us: 0, span_count: 0, project: "", agent: "", session: "", has_error: false, referenced: false, ...o });
 
@@ -28,6 +28,31 @@ describe("opening an Executions trace on the graph", () => {
     expect(liveTraceSessionId(live("   "))).toBeNull();
     expect(liveTraceSessionId(null)).toBeNull();
     expect(liveTraceSessionId(undefined)).toBeNull();
+  });
+
+  it("flags a live trace that arrived with only its root span, and never an imported one", () => {
+    const span = (id: string, parent_id = ""): TraceSpan => ({ id, parent_id, name: id, start_time_us: 0, end_time_us: 10, duration_us: 10, status: "ok", attributes: {}, events: [] });
+    const root = span("root");
+    const live = (o: Partial<Trace>): Trace => ({ id: "t", session_id: "s", spans: [root], total_duration_ms: 1, ...o });
+    // Live origin, root only — in the spans list, or only as root_span.
+    expect(liveTraceRootOnly(live({ read_from: "connected Loom (127.0.0.1:5006)" }), "")).toBe(true);
+    expect(liveTraceRootOnly(live({ spans: [], root_span: root, read_from: "connected Loom (127.0.0.1:5006)" }), "")).toBe(true);
+    // A stored live capture keeps showing it: it must not masquerade as complete.
+    expect(liveTraceRootOnly(live({ read_from: "trace database (live capture from 127.0.0.1:5006; Loom could not serve it)" }), "")).toBe(true);
+    // Duplicate copies of the root still count as one span.
+    expect(liveTraceRootOnly(live({ spans: [root, root], read_from: "connected Loom (127.0.0.1:5006)" }), "")).toBe(true);
+    // More than one span, or a lone orphan, is not this case.
+    expect(liveTraceRootOnly(live({ spans: [root, span("child", "root")], read_from: "connected Loom (127.0.0.1:5006)" }), "")).toBe(false);
+    expect(liveTraceRootOnly(live({ spans: [span("orphan", "gone")], read_from: "connected Loom (127.0.0.1:5006)" }), "")).toBe(false);
+    expect(liveTraceRootOnly(live({ spans: [], root_span: null, read_from: "connected Loom (127.0.0.1:5006)" }), "")).toBe(false);
+    // Imported traces are historical records, not backend returns.
+    expect(liveTraceRootOnly(live({ read_from: "saved archive (JSONL)" }), "archive")).toBe(false);
+    expect(liveTraceRootOnly(live({ read_from: "trace database (saved archive)" }), "archive")).toBe(false);
+    // read_from absent (older backend/capture): the open source decides.
+    expect(liveTraceRootOnly(live({ read_from: undefined }), "archive")).toBe(false);
+    expect(liveTraceRootOnly(live({ read_from: undefined }), "")).toBe(true);
+    expect(liveTraceRootOnly(live({ read_from: undefined }), "127.0.0.1:5006")).toBe(true);
+    expect(liveTraceRootOnly(null, "")).toBe(false);
   });
 
   it("carries only the recorded experiment reference, and an unindexed trace's stays unknown", () => {
@@ -121,7 +146,8 @@ describe("trace browser helpers", () => {
   });
 
   it("classifies index errors honestly", () => {
-    expect(describeIndexError("TRACE_INDEX_MISSING: No imported traces at X").state).toBe("missing");
+    expect(describeIndexError("Loom is unavailable at 127.0.0.1:5006.").state).toBe("missing");
+    expect(describeIndexError("Loom is unavailable at 127.0.0.1:5006.").text).toContain("loom.db");
     expect(describeIndexError('"list_imported_traces" needs the Tauri app').state).toBe("desktop");
     expect(describeIndexError("boom").state).toBe("error");
   });

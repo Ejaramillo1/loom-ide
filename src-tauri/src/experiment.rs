@@ -8,6 +8,9 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::Write;
 use std::path::PathBuf;
+
+use crate::store::Persist;
+use crate::workspace_api::{self, Columns, Mirror};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -43,6 +46,35 @@ pub struct Experiment {
 pub struct ExperimentStore {
     path: PathBuf,
     items: Vec<Experiment>,
+    persist: Persist,
+}
+
+fn experiment_cols(e: &Experiment) -> Columns {
+    Columns {
+        title: e.title.clone(),
+        status: e.status.clone(),
+        ..Default::default()
+    }
+}
+
+/// Arms left "running" by a previous app run are reset to "defined": their
+/// run died with the process and can never complete. True when any was.
+fn reset_running(items: &mut [Experiment]) -> bool {
+    let mut any_reset = false;
+    for exp in items.iter_mut() {
+        let mut reset = false;
+        for arm in exp.arms.iter_mut() {
+            if arm.status == "running" {
+                arm.status = "defined".to_string();
+                reset = true;
+            }
+        }
+        if reset {
+            exp.status = self_status(exp);
+            any_reset = true;
+        }
+    }
+    any_reset
 }
 
 fn new_id(prefix: &str) -> String {
@@ -53,6 +85,7 @@ fn new_id(prefix: &str) -> String {
     format!("{prefix}-{nanos}")
 }
 
+#[cfg_attr(not(test), allow(dead_code))] // file mode: tests and legacy data
 fn now_unix_secs() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -61,6 +94,7 @@ fn now_unix_secs() -> i64 {
 }
 
 /// Path for a preserved copy of a corrupt store file, next to the original.
+#[cfg_attr(not(test), allow(dead_code))] // file mode: tests and legacy data
 fn corrupt_backup_path(path: &PathBuf) -> PathBuf {
     let mut p = path.clone().into_os_string();
     p.push(format!(".corrupt-{}", now_unix_secs()));
@@ -74,25 +108,17 @@ impl ExperimentStore {
     /// with a message telling the user where the file went.
     /// Arms left "running" by a previous app run are reset to "defined":
     /// their run died with the process and can never complete.
+    #[cfg_attr(not(test), allow(dead_code))] // file mode: tests and legacy data
     pub fn load(path: PathBuf) -> Result<Self, String> {
         match fs::read_to_string(&path) {
             Ok(text) => match serde_json::from_str::<Vec<Experiment>>(&text) {
                 Ok(mut items) => {
-                    let mut any_reset = false;
-                    for exp in items.iter_mut() {
-                        let mut reset = false;
-                        for arm in exp.arms.iter_mut() {
-                            if arm.status == "running" {
-                                arm.status = "defined".to_string();
-                                reset = true;
-                            }
-                        }
-                        if reset {
-                            exp.status = self_status(exp);
-                            any_reset = true;
-                        }
-                    }
-                    let store = Self { path, items };
+                    let any_reset = reset_running(&mut items);
+                    let store = Self {
+                        path,
+                        items,
+                        persist: Persist::File,
+                    };
                     if any_reset {
                         store.save()?;
                     }
@@ -111,12 +137,35 @@ impl ExperimentStore {
                 let store = Self {
                     path,
                     items: Vec::new(),
+                    persist: Persist::File,
                 };
                 store.save()?;
                 Ok(store)
             }
             Err(e) => Err(format!("Cannot read {}: {e}", path.display())),
         }
+    }
+
+    /// A store that holds nothing until `connect` (see workspace_api).
+    pub fn pending() -> Self {
+        Self {
+            path: PathBuf::new(),
+            items: Vec::new(),
+            persist: Persist::Pending,
+        }
+    }
+
+    /// Load from the backend and write through to it from now on.
+    pub fn connect(&mut self, fallback_order: &[String]) -> Result<(), String> {
+        let (mirror, mut items) =
+            Mirror::load::<Experiment>(workspace_api::KIND_EXPERIMENT, fallback_order)?;
+        let any_reset = reset_running(&mut items);
+        self.items = items;
+        self.persist = Persist::Remote(std::sync::Mutex::new(mirror));
+        if any_reset {
+            self.save()?;
+        }
+        Ok(())
     }
 
     pub fn items(&self) -> Vec<Experiment> {
@@ -127,6 +176,9 @@ impl ExperimentStore {
     /// it, then rename over the live file, so a crash mid-write can never
     /// leave a truncated store behind.
     pub fn save(&self) -> Result<(), String> {
+        if let Some(result) = self.persist.sync(&self.items, |e| &e.id, experiment_cols) {
+            return result;
+        }
         if let Some(parent) = self.path.parent() {
             fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }

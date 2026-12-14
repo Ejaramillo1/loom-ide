@@ -83,6 +83,7 @@ type ChatStubs = {
   askLoom: ReturnType<typeof vi.fn>;
   recordRunStart: ReturnType<typeof vi.fn>;
   recordRunSettle: ReturnType<typeof vi.fn>;
+  captureLiveTrace: ReturnType<typeof vi.fn>;
   trackPendingHit: ReturnType<typeof vi.fn>;
   resolvePendingHit: ReturnType<typeof vi.fn>;
 };
@@ -112,6 +113,7 @@ function defaultStubs(): ChatStubs {
     askLoom: vi.fn(async () => ({ text: "unary reply" })),
     recordRunStart: vi.fn(() => "run-1"),
     recordRunSettle: vi.fn(),
+    captureLiveTrace: vi.fn(async () => {}),
     trackPendingHit: vi.fn(),
     resolvePendingHit: vi.fn(),
   };
@@ -151,6 +153,9 @@ async function shell(stubs: ChatStubs = defaultStubs()) {
       let spatialPane={tab:"conversation",open:true}, otherPane={tab:"context",open:true};
       const ALL_VIEWS=["spatial","code","work","experiment","agents","knowledge","artifacts"];
       const knowledge={refresh:async()=>{}};
+      // The extracted source includes Graph trace-refresh callbacks.
+      const knowledgeGraph={tracesChanged:()=>{}};
+      const closeGraphCompanion=()=>{};
       const isRightDrawer=()=>false, resetRightColWidth=()=>{}, closeLeftDrawer=()=>{}, closeMenus=()=>{}, updateScrim=()=>{};
       ${source.slice(source.indexOf("function applyRightPane()"),source.indexOf("/** Open the right pane"))}
       ${source.slice(source.indexOf("function openRight("),source.indexOf("function selectRightTab("))}
@@ -188,7 +193,7 @@ async function shell(stubs: ChatStubs = defaultStubs()) {
     "refreshSessions", "refreshAgents", "setWorkSession",
     "renderWorkList", "renderSessionBar", "loadWorkArtifacts",
     "getLoomStatus", "answerClarification", "buildChatContext", "expandChatOnReply", "cancelLoomStream",
-    "askLoomStream", "askLoom", "recordRunStart", "recordRunSettle", "trackPendingHit", "resolvePendingHit",
+    "askLoomStream", "askLoom", "recordRunStart", "recordRunSettle", "captureLiveTrace", "trackPendingHit", "resolvePendingHit",
     code + "\nreturn install();",
   )(
     document, window, (sel: string) => node(sel.slice(1)), localStorage,
@@ -201,7 +206,7 @@ async function shell(stubs: ChatStubs = defaultStubs()) {
     stubs.refreshSessions, stubs.refreshAgents, stubs.setWorkSession,
     stubs.renderWorkList, stubs.renderSessionBar, stubs.loadWorkArtifacts,
     stubs.getLoomStatus, stubs.answerClarification, stubs.buildChatContext, stubs.expandChatOnReply, cancelLoomStream,
-    stubs.askLoomStream, stubs.askLoom, stubs.recordRunStart, stubs.recordRunSettle, stubs.trackPendingHit, stubs.resolvePendingHit,
+    stubs.askLoomStream, stubs.askLoom, stubs.recordRunStart, stubs.recordRunSettle, stubs.captureLiveTrace, stubs.trackPendingHit, stubs.resolvePendingHit,
   );
   return { api, stubs, node, window, localStorage, cancelLoomStream };
 }
@@ -569,6 +574,8 @@ it("captures the SSE completion event's trace_id into the run record and offers 
   );
   const traceBtn = state.msg.children.find((c: any) => c.className === "chat-trace");
   expect(traceBtn?.textContent).toBe("View trace ›");
+  // The backend persists live spans itself: Desktop keeps no copy.
+  expect(stubs.captureLiveTrace).not.toHaveBeenCalled();
 });
 
 it("keeps the completion event's trace_id on a failed streamed turn", async () => {
@@ -587,6 +594,8 @@ it("keeps the completion event's trace_id on a failed streamed turn", async () =
     "run-1",
     expect.objectContaining({ status: "failed", partial: true, traceId: "tr-fail" }),
   );
+  // The backend persists the failed turn's spans; Desktop keeps no copy.
+  expect(stubs.captureLiveTrace).not.toHaveBeenCalled();
 });
 
 it("leaves the run record's trace id null when the server records no trace", async () => {
@@ -608,6 +617,8 @@ it("leaves the run record's trace id null when the server records no trace", asy
     expect.objectContaining({ status: "succeeded", traceId: null }),
   );
   expect(state.msg.children.some((c: any) => c.className === "chat-trace")).toBe(false);
+  // Nothing is captured by Desktop in any case.
+  expect(stubs.captureLiveTrace).not.toHaveBeenCalled();
 });
 
 

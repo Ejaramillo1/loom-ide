@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import type { HistoryMessage, Trace, TraceSpan } from "./api";
-import { buildFlow, classifySpan, discloseFlow, disconnectedRootIds, flowRelated, flowRootSpan, hiddenBy, recordedParent, revealFlowPath, spanCategorySource } from "./trace-flow";
+import { buildFlow, classifySpan, discloseFlow, disconnectedRootIds, flowIntegrity, flowRelated, flowRootSpan, hiddenBy, recordedParent, revealFlowPath, spanCategorySource } from "./trace-flow";
 import { conversationTurns, historyExtras, prettyJson, sessionCostTotal, sessionLabel, toolCallFacts, toolResultView, turnCostLabel } from "./session-conversation";
 
 let t = 0;
@@ -207,6 +207,27 @@ describe("buildFlow", () => {
       for (const id of ["cycle-tail", "cycle-a", "cycle-b", "self-tail", "self", "orphan"]) expect(flow.parents.get(id)).toBeUndefined();
       expect(flow.parents.get("orphan-child")).toBe("orphan");
     }
+  });
+
+  it("reports true missing parents and invalid ancestry independent of layout and disclosure", () => {
+    const root = span("root", "", "agent.chat");
+    const child = span("child", "root", "llm.completion");
+    const orphan = span("orphan", "not-recorded", "tool.execute");
+    const a = span("a", "b", "agent.chat");
+    const b = span("b", "a", "llm.completion");
+    const self = span("self", "self", "tool.execute");
+    const tail = span("tail", "a", "tool.execute");
+    const data = trace([root, child, orphan, a, b, self, tail]);
+    const flow = buildFlow(data, new Set(), "all");
+    const integrity = flowIntegrity(data, flow);
+    expect(integrity.missingParents).toEqual(["orphan"]);
+    expect(integrity.invalidAncestry).toEqual(["a", "b", "self", "tail"]);
+    expect(integrity.missingParents).not.toContain("child");
+    // The same raw trace has the same integrity regardless of visible nodes.
+    const filtered = discloseFlow(flow, flow.start!, new Set(), false).flow;
+    expect(flowIntegrity(data, filtered)).toEqual(integrity);
+    const separateRoot = { ...trace([child]), root_span: root };
+    expect(flowIntegrity(separateRoot, buildFlow(separateRoot))).toEqual({ missingParents: [], invalidAncestry: [] });
   });
 
   it("distinguishes recorded empty input and output from missing attributes", () => {
@@ -764,5 +785,38 @@ describe("WP01 telemetry fidelity: unknown is not zero, empty is not missing", (
       { text: null, hint: "Recorded an empty result." },
       { text: "rows", hint: null },
     ]);
+  });
+});
+
+describe("one trace view", () => {
+  // The Graph shows a trace at the overview level only. Opening every folded
+  // group ("Expand all") must reveal exactly the spans the former "All spans"
+  // level showed, so dropping the level switch loses nothing.
+  it("Expand all at the overview level shows every span the All spans level showed", () => {
+    const root = span("root", "", "server.StreamWeave");
+    const chat = span("chat", root.id, "agent.chat_with_progress");
+    const spans = [
+      root, chat,
+      span("save1", chat.id, "session_store.save_message"),
+      span("save2", chat.id, "session_store.save_message"),
+      span("recall", chat.id, "graph_memory.recall"),
+      span("q1", "recall", "sqlite.graph_memory.search_entities"),
+      span("q2", "recall", "sqlite.graph_memory.list_entities"),
+      span("llm", chat.id, "llm.completion"),
+      span("tool", chat.id, "agent.tool_execution"),
+      span("task", "tool", "task_manager.close"),
+      span("bus", "tool", "bus.publish"),
+    ];
+    const t = trace(spans);
+    const everyGroup = new Set(spans.map((s) => `group:${s.id}`));
+    const allLevel = buildFlow(t, new Set(), "all");
+    const expanded = buildFlow(t, everyGroup, "overview");
+    const shown = (f: ReturnType<typeof buildFlow>) => spans.filter((s) => f.owner.get(s.id) === `span:${s.id}`).map((s) => s.id).sort();
+    expect(shown(allLevel)).toEqual(spans.map((s) => s.id).sort());
+    expect(shown(expanded)).toEqual(shown(allLevel));
+    // Folded, the internal steps sit in groups and no span is lost.
+    const folded = buildFlow(t, new Set(), "overview");
+    expect(folded.nodes.some((n) => n.kind === "group")).toBe(true);
+    expect(spans.every((s) => folded.owner.has(s.id))).toBe(true);
   });
 });
