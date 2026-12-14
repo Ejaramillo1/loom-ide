@@ -2975,12 +2975,34 @@ body.resizing {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 6px;
   padding: 10px 12px;
   font-size: 11.5px;
   letter-spacing: 0;
   text-transform: none;
   color: var(--muted);
   border-bottom: 1px solid var(--line);
+}
+
+.file-tree-tabs {
+  display: flex;
+  min-width: 0;
+  gap: 2px;
+}
+
+.file-tree-tab {
+  min-width: 0;
+  padding: 4px 7px;
+  border-radius: var(--radius-control);
+  color: var(--muted);
+  font-size: 11.5px;
+  white-space: nowrap;
+}
+
+.file-tree-tab.active {
+  color: var(--ink);
+  background: var(--surface);
+  font-weight: 600;
 }
 
 .file-tree-body {
@@ -2990,6 +3012,19 @@ body.resizing {
   padding: 6px 0 10px;
   scrollbar-width: thin;
   scrollbar-color: var(--line) transparent;
+}
+
+.bridge-file-note {
+  padding: 6px 10px 10px;
+  color: var(--muted);
+  font-size: 11.5px;
+  line-height: 1.45;
+}
+
+.bridge-file-btn {
+  width: 100%;
+  padding-top: 5px;
+  padding-bottom: 5px;
 }
 
 .file-tree-actions {
@@ -3740,6 +3775,17 @@ body.resizing {
 .workflow-list li:last-child,
 .artifact-list li:last-child {
   border-bottom: none;
+}
+
+.bridge-evidence-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+#view-knowledge:not(:has(#knowledge-tabs [data-tab="evidence"][aria-pressed="true"])) .bridge-evidence-host {
+  display: none;
 }
 
 .workflow-info,
