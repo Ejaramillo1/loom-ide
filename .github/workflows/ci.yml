@@ -1,14 +1,14 @@
-# Runs on every push to tauri-prototype and every pull request targeting
-# it. Two jobs: the frontend (typecheck + build + vitest) and the backend
+# Runs on pushes and pull requests targeting main or tauri-prototype.
+# Two jobs: the frontend (typecheck + build + vitest) and the backend
 # (fmt + clippy + check + cargo test). A new push cancels the in-progress
 # run for the same branch.
 name: CI
 
 on:
   push:
-    branches: [tauri-prototype]
+    branches: [main, tauri-prototype]
   pull_request:
-    branches: [tauri-prototype]
+    branches: [main, tauri-prototype]
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -27,6 +27,8 @@ jobs:
       - run: npm ci
       - run: npm run build
       - run: npm test
+      - name: Check the spatial workspace in Chrome
+        run: CHROMIUM_BIN="$(command -v google-chrome)" npm run test:spatial
 
   backend:
     name: Backend (fmt + clippy + check + tests)

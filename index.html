@@ -21,7 +21,7 @@
             <button id="overview-sphere" class="brand-ring" type="button" aria-label="Return to Overview" title="Return to Overview"></button>
             <span class="brand-name">Loom</span>
           </div>
-          <details class="application-controls"><summary aria-label="Application menu">Menu</summary><nav id="app-menu" class="app-menu" aria-label="Application"></nav></details>
+          <nav id="app-menu" class="app-menu" aria-label="Application"></nav>
           <div class="vdiv" aria-hidden="true"></div>
           <button class="objective" id="objective-btn" type="button" title="Open this work in Work view" hidden>
             <span class="obj-label">You are working on:</span>
@@ -43,10 +43,10 @@
         <div class="main">
 
 
-          <!-- Left pane: active intent + work catalogue. It is shown in
-               Work and Experiment; other modes give their content the room. -->
+          <!-- Left pane: active intent + work catalogue. Shown in Experiment;
+               in Work the catalogue moves into the main view (setMode). -->
           <aside class="left-col" id="left-col" aria-label="Work navigation">
-            <section class="work-panel" aria-label="Work">
+            <section class="work-panel" id="work-panel" aria-label="Work">
               <div class="pane-head">
                 <div>
                   <h2>Work</h2>
@@ -62,7 +62,6 @@
                 </span></span>
                 <button class="icon-btn small drawer-close" id="left-close" type="button" aria-label="Close work panel">✕</button>
               </div>
-              <details class="intent-disclosure"><summary>Intent &amp; autonomy</summary><div id="intent-header" class="intent-header" aria-label="Active intent"></div></details>
               <ul id="work-list" class="work-list"></ul>
               <p class="list-empty" id="work-empty" hidden>No work matches this search.</p>
               <div id="knowledge-search-results"></div>
@@ -115,14 +114,22 @@
                   <p id="work-mode-sub">The selected work, its intent, and what it has produced.</p>
                 </div>
               </div>
-              <form id="new-work-form" class="new-work">
-                <label for="new-work-input">Work title</label>
-                <input id="new-work-input" type="text" placeholder="What would you like to work on?" required autocomplete="off" />
-                <div class="new-work-actions">
-                  <button id="new-work-submit" type="submit" class="btn">Create work</button>
+              <div class="work-layout">
+                <div class="work-catalogue-slot" id="work-catalogue-slot"></div>
+                <div class="work-main">
+                  <form id="new-work-form" class="new-work">
+                    <label for="new-work-input">Work title</label>
+                    <input id="new-work-input" type="text" placeholder="What would you like to work on?" required autocomplete="off" />
+                    <div class="new-work-actions">
+                      <button id="new-work-submit" type="submit" class="btn">Create work</button>
+                    </div>
+                  </form>
+                  <div id="work-detail" class="work-detail"></div>
                 </div>
-              </form>
-              <div id="work-detail" class="work-detail"></div>
+              </div>
+              <!-- Intent & autonomy is shown with the goal in the work detail;
+                   renderWorkDetail moves it there and parks it here between renders. -->
+              <div id="intent-home" hidden><div id="intent-header" class="intent-header" aria-label="Active intent"></div></div>
             </div>
 
             <div id="view-code" class="view view-code" hidden>
@@ -182,7 +189,7 @@
               <div class="mode-head">
                 <div>
                   <h2>Agents</h2>
-                  <p>Agents registered with the Loom server, and the MCP servers they can use.</p>
+                  <p>Agents registered with the Loom server, and the MCP servers they can use. Browse and pick registered tools under Create agent.</p>
                 </div>
                 <div class="agents-actions">
                   <button id="agent-create-btn" class="btn" type="button">Create agent</button>
@@ -216,23 +223,123 @@
                   <button id="feed-refresh" type="button" class="btn ghost">Refresh</button>
                 </div>
               </div>
-              <p id="feed-status" class="knowledge-notice" role="status">Feed is not configured.</p>
+              <p id="feed-status" class="knowledge-notice" role="status">Connecting to the native Feed…</p>
               <div id="feed-list" class="scroll-list"></div>
             </div>
 
             <div id="view-knowledge" class="view view-knowledge" hidden>
-              <div class="mode-head">
-                <h2>Knowledge</h2>
-                <div class="knowledge-tools">
-                  <button id="knowledge-new" type="button" class="btn">New note</button>
-                  <button id="knowledge-sync" type="button" class="btn ghost">Sync from Loom</button>
-                  <button id="knowledge-refresh" type="button" class="btn ghost">Refresh</button>
+              <header class="knowledge-head">
+                <div class="knowledge-head-row">
+                  <h2>Knowledge</h2>
+                  <nav id="knowledge-tabs" class="knowledge-tabs" aria-label="Knowledge views"></nav>
+                  <div id="knowledge-search-slot" class="knowledge-search-slot" hidden></div>
+                  <div class="knowledge-tools knowledge-head-actions">
+                    <button id="knowledge-new" type="button" class="btn">New note</button>
+                    <button id="knowledge-sync" type="button" class="btn ghost">Sync from Loom</button>
+                    <button id="knowledge-refresh" type="button" class="btn ghost" title="Refresh knowledge from the vault">Refresh vault</button>
+                  </div>
                 </div>
-              </div>
-              <nav id="knowledge-tabs" class="knowledge-tabs" aria-label="Knowledge views"></nav>
-              <div id="knowledge-search-slot" class="knowledge-search-slot" hidden></div>
+                <div id="knowledge-graph-head" class="knowledge-graph-head" role="region" aria-label="Graph sources and controls" hidden></div>
+              </header>
               <p id="knowledge-notice" class="knowledge-notice" role="status" hidden></p>
               <div id="bridge-evidence-host" class="knowledge-evidence-host bridge-evidence-host"></div>
+              <!-- Graph companions: recorded trace discovery and authenticated durable history.
+                   These are not independent workspace destinations. -->
+              <section id="graph-browser" class="graph-companion graph-browser" aria-label="Find recorded traces" hidden>
+                <div class="graph-companion-heading">
+                  <div><h3>Find traces</h3><p>Search the recorded index; selecting a trace opens it on the Graph.</p></div>
+                  <button type="button" id="graph-browser-close" class="btn ghost" aria-label="Close trace search">Close</button>
+                </div>
+                <form id="graph-trace-form" class="graph-trace-form" autocomplete="off">
+                  <label for="graph-trace-id">Trace ID</label>
+                  <input id="graph-trace-id" maxlength="128" spellcheck="false" placeholder="Paste an exact trace ID">
+                  <button type="submit" class="btn ghost">Open on Graph</button>
+                  <button type="button" id="trace-browser-refresh" class="btn ghost">Refresh</button>
+                </form>
+                <p id="trace-browser-status" class="trace-browser-status" role="status"></p>
+              <div class="trace-browser">
+                <aside class="trace-browser-groups" aria-label="Trace groups">
+                  <section>
+                    <h3>Projects <small>stored traces</small></h3>
+                    <div id="trace-browser-projects" class="trace-facets"></div>
+                  </section>
+                  <section>
+                    <h3>Loom sessions <small>connected Loom</small></h3>
+                    <p id="trace-browser-loom-sessions-note" class="trajectory-empty"></p>
+                    <div id="trace-browser-loom-sessions" class="trace-facets trace-facets-scroll"></div>
+                  </section>
+                  <section>
+                    <h3>Recorded sessions <small>recorded session IDs</small></h3>
+                    <p id="trace-browser-sessions-empty" class="trajectory-empty" hidden>No imported span records a session.</p>
+                    <div id="trace-browser-sessions" class="trace-facets trace-facets-scroll"></div>
+                  </section>
+                  <section>
+                    <h3>Agents <small>top 25, stored traces</small></h3>
+                    <div id="trace-browser-agents" class="trace-facets trace-facets-scroll"></div>
+                  </section>
+                </aside>
+                <section class="trace-browser-main" aria-label="Recorded traces">
+                  <div class="trace-browser-filters">
+                    <input id="trace-browser-search" type="search" spellcheck="false" placeholder="Search root span, trace ID, agent or session" aria-label="Search imported traces">
+                    <label class="trace-browser-check"><input id="trace-browser-referenced" type="checkbox"> <span id="trace-browser-referenced-label">Referenced in loom-experiments</span></label>
+                  </div>
+                  <p id="trace-browser-active" class="trace-browser-active" hidden><span id="trace-browser-active-text"></span> <button id="trace-browser-clear" type="button" class="btn ghost">Clear</button></p>
+                  <div class="trace-table-wrap">
+                    <table class="trace-table">
+                      <thead><tr><th scope="col">Root span</th><th scope="col">Project</th><th scope="col">Agent</th><th scope="col" class="num">Spans</th><th scope="col">Started</th><th scope="col" class="num" title="Indexed from available span timestamps; a missing end is replaced by its start, so the range may be incomplete.">Indexed span range</th></tr></thead>
+                      <tbody id="trace-browser-rows"></tbody>
+                    </table>
+                    <p id="trace-browser-empty" class="trajectory-empty" hidden></p>
+                  </div>
+                  <div class="trace-pager">
+                    <button id="trace-browser-prev" type="button" class="btn ghost" disabled>Previous</button>
+                    <span id="trace-browser-range" aria-live="polite"></span>
+                    <button id="trace-browser-next" type="button" class="btn ghost" disabled>Next</button>
+                  </div>
+                </section>
+              </div>
+              </section>
+              <section id="graph-history" class="graph-companion graph-history" aria-label="Durable trajectory history" hidden>
+                <div class="graph-companion-heading">
+                  <div><h3>Durable history</h3><p>Recorded run/session event sequences; independent from timed span ancestry.</p></div>
+                  <button type="button" id="graph-history-close" class="btn ghost">Return to Graph</button>
+                </div>
+              <details class="trajectory-gateway" open>
+                <summary><span class="trajectory-gateway-title">Retained trajectory history</span> <span id="trajectory-status" role="status" class="trajectory-gateway-note">Select a project to load retained history.</span></summary>
+                <div class="trajectory-gateway-tools">
+                  <label for="trajectory-project">Project</label>
+                  <input id="trajectory-project" value="loom" maxlength="256" spellcheck="false">
+                  <button id="trajectory-refresh" type="button" class="btn ghost">Refresh</button>
+                </div>
+<div class="trajectory-layout">
+                <section class="trajectory-picker" aria-label="Runs and sessions">
+                  <h3>Runs</h3>
+                  <div id="trajectory-runs" class="trajectory-list"></div>
+                  <p id="trajectory-runs-empty" class="trajectory-empty">No runs loaded.</p>
+                  <button id="trajectory-more-runs" type="button" class="btn ghost" hidden>More runs</button>
+                  <h3>Sessions</h3>
+                  <div id="trajectory-sessions" class="trajectory-list"></div>
+                  <p id="trajectory-sessions-empty" class="trajectory-empty" hidden>No sessions recorded under this run.</p>
+                  <button id="trajectory-more-sessions" type="button" class="btn ghost" hidden>More sessions</button>
+                </section>
+                <section class="trajectory-graph" aria-label="Execution graph">
+                  <div id="trajectory-graph" class="exec-host"></div>
+                  <p id="trajectory-graph-empty" class="trajectory-empty">Select a run to draw its recorded execution.</p>
+                  <button id="trajectory-more-events" type="button" class="btn ghost" hidden>Load more records</button>
+                </section>
+                <section class="trajectory-inspector" aria-label="Inspector">
+                  <div class="exec-inspector-head">
+                    <h3 id="trajectory-inspector-head"></h3>
+                    <button id="trajectory-focus" type="button" class="btn ghost" hidden>Focus</button>
+                  </div>
+                  <p class="exec-inspector-note">Native Loom records, not exact provider-wire data. Externally stored attachments are unavailable.</p>
+                  <div id="trajectory-tabs" class="exec-tabs"></div>
+                  <pre id="trajectory-inspector" class="exec-pre"></pre>
+                </section>
+              </div>
+              </details>
+
+              </section>
               <div id="knowledge-content" class="knowledge-content"></div>
             </div>
             <div id="view-artifacts" class="view view-list" hidden>
@@ -252,7 +359,7 @@
             </div>
           </section>
 
-          <!-- Right pane: one contextual surface with two tabs. The chat
+          <!-- Right pane: one contextual surface. The chat
                lives here so opening it never squeezes the work surface. -->
           <aside class="right-col" id="right-col" aria-label="Context">
             <div class="right-resize" id="right-resize" role="separator" aria-orientation="vertical" aria-label="Resize context panel" tabindex="0"></div>
@@ -260,6 +367,7 @@
               <div class="inspector-tabs" role="tablist" aria-label="Context panel">
                 <button class="inspector-tab active" id="tab-context" type="button" role="tab" aria-selected="true" aria-controls="inspector-context" title="Details of the selected session or agent">Context</button>
                 <button class="inspector-tab" id="tab-conversation" type="button" role="tab" aria-selected="false" aria-controls="chat-panel" title="Conversation with Loom for the selected work">Conversation</button>
+                <button class="inspector-tab" id="tab-trace" type="button" role="tab" aria-selected="false" aria-controls="inspector-trace" title="Inspect the selected trace operation" hidden>Trace</button>
               </div>
               <button class="icon-btn small drawer-close" id="right-close" type="button" aria-label="Close context panel">✕</button>
             </div>
@@ -278,12 +386,6 @@
 
               <!-- Agent detail -->
               <section id="inspector-agent-detail" class="inspector-section" hidden></section>
-
-              <!-- Tools -->
-              <section id="inspector-tools" class="inspector-section" hidden>
-                <h3 class="inspector-section-title">Tools</h3>
-                <div id="inspector-tools-content"></div>
-              </section>
 
               <!-- Models -->
               <section id="inspector-models" class="inspector-section" hidden>
@@ -314,22 +416,30 @@
                 <h3 class="inspector-section-title">Storage status</h3>
                 <div id="inspector-storage-status-content"></div>
               </section>
+
+              <p id="inspector-empty" class="empty inspector-empty" hidden></p>
             </div>
 
+            <section id="inspector-trace" class="inspector-pane" role="tabpanel" aria-labelledby="tab-trace" tabindex="0" hidden>
+              <p class="kg-hint">Open a trace in Knowledge → Graph to inspect its operations.</p>
+            </section>
             <div id="spatial-chat-slot"></div>
             <section class="chat-panel" id="chat-panel" role="tabpanel" aria-labelledby="tab-conversation" aria-label="Conversation" hidden>
               <div class="chat-toolbar">
                 <span class="chat-scope" id="chat-scope">No work selected</span>
+                <button class="chat-context-btn" id="chat-context" type="button" title="Session, agent and server details. Close or Esc comes back here." aria-label="Show session context" aria-controls="right-col">Context</button>
                 <button class="icon-btn small" id="chat-menu-btn" type="button" title="Conversation options" aria-label="Conversation options" aria-expanded="false">···</button>
               </div>
               <div class="chat-menu" id="chat-menu" hidden>
                 <button type="button" id="chat-clear">Clear conversation</button>
               </div>
+              <div id="local-project-controls"></div>
+              <p class="legacy-session-note">Legacy session actions are not linked to local projects. Project-linked sessions are unavailable.</p>
               <div class="session-bar">
                 <select id="session-select" class="session-select" aria-label="Session" title="Conversation session">
                   <option value="">No session</option>
                 </select>
-                <button class="icon-btn small" id="session-new" type="button" title="New session" aria-label="New session">＋</button>
+                <button class="icon-btn small" id="session-new" type="button" title="New legacy session (not linked to a local project)" aria-label="New legacy session">＋</button>
                 <button class="icon-btn small" id="session-resume" type="button" title="Resume the selected session" aria-label="Resume session">↻</button>
                 <button class="icon-btn small" id="session-delete" type="button" title="Delete the selected session" aria-label="Delete session">🗑</button>
                 <select id="agent-select" class="agent-select" aria-label="Agent" title="Agent">
@@ -369,7 +479,10 @@
     </dialog>
     <dialog id="permission-dialog" class="app-help-dialog" aria-labelledby="permission-dialog-title">
       <h2 id="permission-dialog-title">Request tool permission</h2>
-      <p>Ask Loom to hold <strong id="permission-tool-name"></strong> behind a human decision for a session.</p>
+      <p>Ask Loom to hold a tool behind a human decision for one running session. This doesn't add or remove tools on any agent — choose an agent's tools in Agents → Create agent.</p>
+      <label for="permission-tool">Tool</label>
+      <select id="permission-tool"><option value="">Choose a tool…</option></select>
+      <p id="permission-tool-note" class="agent-create-note"></p>
       <label for="permission-session">Session</label>
       <input id="permission-session" type="text" autocomplete="off" spellcheck="false" />
       <label for="permission-risk">Risk level</label>
@@ -498,13 +611,52 @@
       </div>
     </dialog>
     <dialog id="agent-create-dialog" class="app-help-dialog" aria-labelledby="agent-create-title">      <h2 id="agent-create-title">Create agent</h2>
-      <p>Describe the agent, and the Weaver proposes a config for your review — or paste a config (or choose a preset) directly.</p>
-      <label for="agent-describe">Describe the agent</label>
-      <textarea id="agent-describe" rows="3" spellcheck="false" placeholder="An agent that reviews markdown notes and proposes links…"></textarea>
-      <button id="agent-describe-btn" class="btn ghost" type="button">Describe → build config</button>
-      <label for="agent-preset">Or start from a preset</label>
-      <select id="agent-preset"><option value="">No preset</option></select>
-      <label for="agent-config">Agent config (JSON)</label>
+      <p>Start from a preset and pick a model, tools and skills from your local Loom — or describe the agent for the Weaver, or paste a config directly.</p>
+      <p id="agent-create-offline" class="agent-create-note" role="status" hidden></p>
+      <label for="agent-preset">Start from</label>
+      <select id="agent-preset"><option value="">Scratch (no preset)</option></select>
+      <p id="agent-preset-note" class="agent-create-note"></p>
+      <label for="agent-name">Name</label>
+      <input id="agent-name" type="text" spellcheck="false" autocomplete="off" placeholder="notes_linker" />
+      <label for="agent-description">Description</label>
+      <input id="agent-description" type="text" autocomplete="off" />
+      <label for="agent-system-prompt">System prompt</label>
+      <textarea id="agent-system-prompt" rows="3" placeholder="You review markdown notes and propose links…"></textarea>
+      <label for="agent-provider">Provider</label>
+      <select id="agent-provider"><option value="">Server default</option></select>
+      <p id="agent-provider-note" class="agent-create-note"></p>
+      <label for="agent-model">Model</label>
+      <select id="agent-model"><option value="">Server default</option></select>
+      <p id="agent-model-note" class="agent-create-note"></p>
+      <fieldset class="agent-create-picks">
+        <legend>Tools</legend>
+        <p class="agent-create-note agent-tools-help">The tools registered with your local Loom. Ticked tools become part of this new agent's config; this doesn't grant or request permission in a running session.</p>
+        <div id="agent-tools" class="agent-create-checklist"></div>
+        <p id="agent-tools-note" class="agent-create-note"></p>
+      </fieldset>
+      <fieldset class="agent-create-picks">
+        <legend>MCP servers</legend>
+        <div id="agent-mcp" class="agent-create-checklist"></div>
+        <p id="agent-mcp-note" class="agent-create-note"></p>
+      </fieldset>
+      <label for="agent-skills">Skills (names, comma-separated)</label>
+      <input id="agent-skills" type="text" spellcheck="false" autocomplete="off" />
+      <p class="agent-create-note">Local Loom has no skills list over HTTP, so type the skill names to enable.</p>
+      <fieldset class="agent-create-picks">
+        <legend>Patterns</legend>
+        <div id="agent-pattern-list" class="agent-create-checklist"></div>
+        <p id="agent-patterns-note" class="agent-create-note"></p>
+        <label class="agent-create-check"><input id="agent-patterns" type="checkbox" checked /> Let Loom inject matching patterns</label>
+        <p class="agent-create-note">Local Loom has no per-agent pattern list: picks are saved in the agent's metadata and turn pattern injection on, and Loom still chooses the matching patterns each turn.</p>
+      </fieldset>
+      <details class="agent-create-weaver">
+        <summary>Or describe the agent for the Weaver</summary>
+        <label for="agent-describe">Describe the agent</label>
+        <textarea id="agent-describe" rows="3" spellcheck="false" placeholder="An agent that reviews markdown notes and proposes links…"></textarea>
+        <button id="agent-describe-btn" class="btn ghost" type="button">Describe → build config</button>
+      </details>
+      <label for="agent-config">Agent config (JSON) — the pickers fill this in; edit it freely before creating</label>
+      <p id="agent-config-note" class="agent-create-note" hidden>Edited by hand — the pickers no longer change it. <button id="agent-config-rebuild" class="btn ghost" type="button">Rebuild from pickers</button></p>
       <textarea id="agent-config" class="agent-config" rows="10" spellcheck="false"></textarea>
       <p id="agent-create-error" class="file-create-error" role="alert" hidden></p>
       <div class="file-create-buttons">
