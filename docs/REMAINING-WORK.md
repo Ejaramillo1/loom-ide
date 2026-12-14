@@ -32,7 +32,18 @@ Verification at `5c78a910` (2 Dec 2026): frontend 149 tests, Tauri 145 tests
 
 | # | Item | What would close it | Acceptance check |
 |---|---|---|---|
-| 9 | Feed epic (#2): human-facing agent feed | The IDE is the intended feed client; needs Ari's durable `feed.read`/`feed.append` contract + authenticated principals. | A signed-in user reads/appends the feed through the IDE against the real gateway. |
+| 9 | Feed epic (#2) | The read-only view and Rust reader shipped at `e974800`. Connect the desktop human identity to the pilot and verify the loopback connection on the laptop. | Read an event written by an authorized agent, paginate, refresh and switch project/identity without carrying rows or cursors across scopes. Decisions are recorded in the authorized human context. |
+
+### Agentic audit coverage
+
+AP-01 and AP-02 map to items 1 and 2. Item 3 covers the RPC portion of AP-03. Items 5, 6 and 4 address parts of AP-06, AP-07 and AP-10 respectively. The [audit catalogue](audits/agentic-best-practices/) provides the original scope.
+
+| Outstanding item | Evidence required |
+|---|---|
+| AP-04, duplicated storage | Choose the owning store and verify a migration and rollback using existing records. |
+| AP-05, held-out evaluation | Pin a held-out set and record results separately from tuning runs. |
+| AP-08, approvals at execution | On the actual client/server path, demonstrate current approval succeeds and a changed revision, expired decision or revocation prevents execution. |
+| AP-09, MCP compatibility | Record the negotiated protocol and the decision on exposing Loom as an MCP server. Keep that integration separate from the two feed tools. |
 
 ## Done — do not reopen
 

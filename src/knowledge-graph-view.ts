@@ -10,7 +10,7 @@ import { svgNode } from "./knowledge";
 import { buildGraphModel, COL_GAP, filterModel, layoutModel, lineageStates, neighbourhood, NODE_H, NODE_W, PAD, ROW_GAP, scopeKey, type GraphKind, type GraphModel, type GraphNode, type GraphScope, type LineageState, type Placed } from "./knowledge-graph-model";
 import { exactIndexedTrace, experimentReference, formatRecordedDuration, formatTraceNodeDuration, formatTraceStart, formatTraceSumDuration, liveTraceRootOnly, liveTraceSessionId, lookupIndexedTrace, normalizeTraceSource, recordedTraceDurationUs, recordedTraceScope, TRACE_SOURCE_KEY } from "./trace-browser";
 import { conversationTurns, historyExtras, toolCallFacts, toolResultView, turnCostLabel } from "./session-conversation";
-import { buildFlow, discloseFlow, disconnectedRootIds, FLOW_COL, FLOW_LEVEL_LABEL, FLOW_ROW, FLOW_TYPE_LABEL, flowRelated, flowRootSpan, hiddenBy, recordedParent, revealFlowPath, spanCategorySource, type Flow, type FlowDisclosure, type FlowEdge, type FlowEnding, type FlowLevel, type FlowNode, type FlowType } from "./trace-flow";
+import { buildFlow, discloseFlow, disconnectedRootIds, FLOW_COL, FLOW_ROW, FLOW_TYPE_LABEL, flowIntegrity, flowRelated, flowRootSpan, hiddenBy, recordedParent, revealFlowPath, spanCategorySource, type Flow, type FlowDisclosure, type FlowEdge, type FlowEnding, type FlowLevel, type FlowNode, type FlowType } from "./trace-flow";
 import { semanticInspector } from "./span-inspector-view";
 import { queuePersistenceRelations, semanticLabel, toolRelations, type Relation } from "./span-semantics";
 import { DRAG_THRESHOLD, centreOn, clampPan, fitView, panBy, viewBoxOf, zoomAt, type PanZoom } from "./viewbox";
@@ -21,7 +21,6 @@ export interface KnowledgeGraphDeps {
   loadProject(scope: GraphScope, offset: number): Promise<ImportedTraceOverview>;
   listTraces(query: ImportedTraceQuery): Promise<ImportedTracePage>;
   getTrace(traceId: string, source: string): Promise<Trace>;
-  persistArchive(sourceDir?: string): Promise<string>;
   /** A connected Loom session's message history; rejects when Loom cannot serve it. */
   loadHistory?(sessionId: string): Promise<HistoryMessage[]>;
   loadHawkSessions?(): Promise<string[]>;
@@ -31,6 +30,9 @@ export interface KnowledgeGraphDeps {
   openNote(id: string): void;
   showTraceInspector?(): void;
   setTraceInspector?(panel: HTMLElement | null): void;
+  /** Graph-owned discovery and durable-history companions; never another workspace page. */
+  browseTraces?(): void;
+  browseDurableHistory?(): void;
 }
 
 const FLOW_TYPES: FlowType[] = ["input", "prompt", "agent", "llm", "tool", "result", "memory", "other"];
@@ -150,6 +152,24 @@ export function createKnowledgeGraph(deps: KnowledgeGraphDeps) {
   let hawkSelected = "", hawkDetail: HawkRecordedSession | null = null, hawkDetailError = "", hawkDetailLoading = false, hawkGen = 0;
   let overview: ImportedTraceOverview | null = null, overviewError = "";
   let loading: Promise<void> | null = null, loaded = false;
+  /** A press is in progress inside the graph; redraws wait for its release. */
+  let pointerHeld = false, drawPending = false;
+  const trackedHosts = new WeakSet<HTMLElement>();
+  function trackPointer(el: HTMLElement) {
+    if (trackedHosts.has(el)) return;
+    trackedHosts.add(el);
+    el.addEventListener("pointerdown", (ev) => { if (ev.button === 0) pointerHeld = true; }, true);
+  }
+  const release = () => {
+    if (!pointerHeld) return;
+    pointerHeld = false;
+    // After the click: it is dispatched right after pointerup, on the element
+    // that was pressed. A deferred redraw runs once it has been handled.
+    if (drawPending) setTimeout(() => { if (!pointerHeld && drawPending) { drawPending = false; draw(); } }, 0);
+  };
+  for (const t of ["pointerup", "pointercancel", "blur"] as const) window.addEventListener(t, release, true);
+  /** New traces were recorded since the overview loaded; the next showing reloads it. */
+  let stale = false;
   let focus: string | null = null, selected: string | null = null;
   // Drill-down path (project › agent › session); only its lineage is drawn.
   let path: Level[] = [], projectOverview: ImportedTraceOverview | null = null;
@@ -175,7 +195,14 @@ export function createKnowledgeGraph(deps: KnowledgeGraphDeps) {
   let disclosure: FlowDisclosure["continuation"] = new Map();
   let flowSel: string | null = null, tab: SpanTab = "Summary";
   let positionedFlow: string | null = null;
-  let level: FlowLevel = "operations", failIdx = -1;
+  /**
+   * One trace view: internal steps start folded (the quietest level), any
+   * folded group opens in place, and "Expand all" shows every recorded span.
+   * The former Overview / Operations / All spans switch chose between those
+   * same states, so it is gone.
+   */
+  const level: FlowLevel = "overview";
+  let failIdx = -1;
   let view: PanZoom | null = null;
   // Details card over the stage: shown for a selection until closed; the summary opens on request.
   // The details card is opt-in: hidden on entry; activating a node (or pressing Details) opens it for the selection until dismissed.
@@ -192,7 +219,6 @@ export function createKnowledgeGraph(deps: KnowledgeGraphDeps) {
   let source = "";
   try { source = localStorage.getItem(TRACE_SOURCE_KEY) ?? ""; } catch { /* storage unavailable */ }
   let sourceDraft = source, sourceError = "", sourcesOpen = false;
-  let archiveSaving = false, archiveMessage = "", archiveDir = "";
   let host: HTMLElement | null = null, notes: KnowledgeNote[] = [], edges: KnowledgeEdge[] = [];
 
   function load(force = false) {
@@ -277,7 +303,9 @@ export function createKnowledgeGraph(deps: KnowledgeGraphDeps) {
   function setPath(next: Level[]) {
     ++projectGen; path = next; projectOverview = null; projectLoading = false; projectError = "";
     focus = null; selected = target(); trace = null; search = ""; page = { offset: 0, search: "" }; view = null;
-    if (path.length) void loadProject(); else draw();
+    if (path.length) void loadProject();
+    else if (stale && !loading) { stale = false; load(true); }
+    else draw();
   }
 
 
@@ -347,7 +375,7 @@ export function createKnowledgeGraph(deps: KnowledgeGraphDeps) {
   function openRecordedTrace(id: string, traceSource: string, recorded?: ImportedTrace) {
     const norm = normalizeTraceSource(traceSource);
     source = "addr" in norm ? norm.addr : source;
-    focus = null; search = ""; cardOn = false; level = "operations"; failIdx = -1;
+    focus = null; search = ""; cardOn = false; failIdx = -1;
     flowSel = null; tab = "Summary"; expanded.clear(); branches.clear(); disconnected = false;
     if (recorded) { applyRecorded(id, exactIndexedTrace([recorded], id)); return; }
     applyRecorded(id, null);
@@ -416,14 +444,18 @@ export function createKnowledgeGraph(deps: KnowledgeGraphDeps) {
   }
 
   function render(parent: HTMLElement, nextNotes: KnowledgeNote[], nextEdges: KnowledgeEdge[]) {
-    if (parent !== host) cardOn = false;
+    if (parent !== host) { cardOn = false; trackPointer(parent); }
     host = parent; notes = nextNotes; edges = nextEdges;
-    load();
+    if (stale && !loading) { stale = false; load(true); } else load();
     draw();
   }
 
   function draw() {
     if (!host || !host.isConnected) return;
+    // A redraw replaces every element. One that lands between a press and its
+    // release would swap the pressed button for a new one and the click would
+    // be lost, so a redraw waits until the pointer is released (see below).
+    if (pointerHeld) { drawPending = true; return; }
     const previousSources = document.querySelector<HTMLDetailsElement>(".kg-sources");
     if (previousSources) sourcesOpen = previousSources.open;
     const headerActive = (document.activeElement as HTMLElement | null)?.closest(".knowledge-graph-head")
@@ -468,6 +500,7 @@ export function createKnowledgeGraph(deps: KnowledgeGraphDeps) {
       const st = stage(lineage, backdrop, flow, !!tracePane);
       body.append(st);
       root.append(body);
+      controls.append(exploreMenu());
       mountHead(root, meta, controls);
       host.replaceChildren(root);
       restoreHeaderFocus(headerFocus, inputSelection);
@@ -651,11 +684,11 @@ export function createKnowledgeGraph(deps: KnowledgeGraphDeps) {
     const wrap = el("div", "", "kg-meta");
     const p = el("p", "", "kg-status");
     const parts: string[] = [];
-    if (!loaded) parts.push("Loading sessions and the imported trace index…");
+    if (!loaded) parts.push("Loading sessions and the stored trace index…");
     else {
       parts.push(sessions ? `Connected Loom: ${plural(sessions.length, "session")}${sessionsError ? `; refresh failed: ${sessionsError}` : ""}` : `Connected Loom sessions unavailable: ${sessionsError}`);
       parts.push(overview
-        ? `Imported index (read-only): ${plural(overview.total_traces, "trace")} in ${plural(overview.group_total, "recorded group")}${overview.group_total > overview.groups.length ? `, ${overview.groups.length} shown` : ""}`
+        ? `Stored traces (loom.db): ${plural(overview.total_traces, "trace")} in ${plural(overview.group_total, "recorded group")}${overview.group_total > overview.groups.length ? `, ${overview.groups.length} shown` : ""}`
         : `Imported traces unavailable: ${overviewError.replace(/^TRACE_INDEX_MISSING: /, "")}`);
       parts.push("Loom sessions and history are snapshots; a running execution or live trace is not established by this view");
       if (lineageUnsupported) parts.push("Session lineage unavailable: the connected Loom has no lineage lookup");
@@ -675,33 +708,23 @@ export function createKnowledgeGraph(deps: KnowledgeGraphDeps) {
       try { source ? localStorage.setItem(TRACE_SOURCE_KEY, source) : localStorage.removeItem(TRACE_SOURCE_KEY); } catch { /* storage unavailable */ }
       draw();
     });
-    const archiveLabel = el("label", "Imported archive directory", "kg-archive-label");
-    const archiveInput = el("input");
-    archiveInput.value = archiveDir;
-    archiveInput.placeholder = "Default imported archive directory";
-    archiveInput.setAttribute("aria-label", "Imported archive directory");
-    archiveInput.addEventListener("input", () => { archiveDir = archiveInput.value; });
-    archiveLabel.append(archiveInput);
-    const save = btn(archiveSaving ? "Saving archive…" : "Save imported archive", () => {
-      if (archiveSaving) return;
-      archiveSaving = true; archiveMessage = ""; draw();
-      deps.persistArchive(archiveDir.trim() || undefined).then((message) => {
-        archiveMessage = message;
-        source = "archive"; sourceDraft = source; sourceError = "";
-        try { localStorage.setItem(TRACE_SOURCE_KEY, source); } catch { /* storage unavailable */ }
-        fanned = null; ++fanGen;
-        load(true);
-        if (path.length) void loadProject();
-      }, (error) => { archiveMessage = `Could not save archive: ${errText(error)}`; })
-        .finally(() => { archiveSaving = false; draw(); });
-    }, "btn ghost kg-archive-save");
-    save.disabled = archiveSaving;
-    save.title = "Copy the existing imported archive into app-owned storage without replacing an existing copy.";
-    const archiveStatus = el("p", archiveMessage || "Enter the directory containing the desired traces.jsonl, or leave blank for the default import. Existing archives are not replaced.", "kg-gateway-note");
-    archiveStatus.setAttribute("role", "status");
-    const note = el("p", "Retained trajectory history needs the trajectory gateway; its status is under View → Executions.", "kg-gateway-note");
-    wrap.append(p, src, archiveLabel, save, archiveStatus, note); details.append(wrap);
+    const note = el("p", "Durable trajectory history requires an authorized gateway. Open Graph → Durable history to check availability; an HTTP 404 does not provide recorded events.", "kg-gateway-note");
+    wrap.append(p, src, note); details.append(wrap);
     return details;
+  }
+
+  /** Keep discovery available in both the graph overview and open trace mode. */
+  function exploreMenu() {
+    const explore = el("details", "", "kg-explore-menu");
+    const summary = el("summary", "Explore", "btn ghost");
+    summary.title = "Find traces or inspect authenticated durable history";
+    summary.dataset.headerFocus = "explore";
+    explore.append(summary);
+    const options = el("div", "", "kg-explore-options");
+    if (deps.browseTraces) options.append(btn("Find traces", () => { explore.open = false; deps.browseTraces!(); }));
+    if (deps.browseDurableHistory) options.append(btn("Durable history", () => { explore.open = false; deps.browseDurableHistory!(); }));
+    explore.append(options);
+    return explore;
   }
 
   function toolbar() {
@@ -743,6 +766,7 @@ export function createKnowledgeGraph(deps: KnowledgeGraphDeps) {
     refresh.disabled = sessionsRefreshing || !!loading;
     refresh.title = "Reload Loom sessions and their conversation history; not a live execution feed.";
     bar.append(q, legend, sessionPicker, refresh, reload);
+    bar.append(exploreMenu());
     if (deps.loadHawkSessions && deps.loadHawkSession) bar.append(hawkPanel());
     return bar;
   }
@@ -950,8 +974,15 @@ export function createKnowledgeGraph(deps: KnowledgeGraphDeps) {
             const lift = Math.max(70, Math.abs(q.x - p.x) / 3);
             d = `M${p.x} ${p.y} C${p.x} ${Math.min(p.y, q.y) - lift} ${q.x} ${Math.min(p.y, q.y) - lift} ${q.x} ${q.y}`;
           } else if (p.y !== q.y) {
-            const tx = p.x + 44, r = 14, dir = q.y > p.y ? 1 : -1;
-            d = `M${p.x} ${p.y} H${tx - r} Q${tx} ${p.y} ${tx} ${p.y + dir * r} V${q.y - dir * r} Q${tx} ${q.y} ${tx + r} ${q.y} H${q.x}`;
+            // Recorded ancestry is a direct, continuous relationship, not
+            // the shared vertical "metro" elbow that looks like a cut wire.
+            if (e.rel === "contains") {
+              const bend = Math.max(36, Math.min(130, Math.abs(q.x - p.x) / 2));
+              d = `M${p.x} ${p.y} C${p.x + bend} ${p.y} ${q.x - bend} ${q.y} ${q.x} ${q.y}`;
+            } else {
+              const tx = p.x + 44, r = 14, dir = q.y > p.y ? 1 : -1;
+              d = `M${p.x} ${p.y} H${tx - r} Q${tx} ${p.y} ${tx} ${p.y + dir * r} V${q.y - dir * r} Q${tx} ${q.y} ${tx + r} ${q.y} H${q.x}`;
+            }
           }
           const index = activeEdges.get(edgeKey(e));
           const path = svgNode("path", {
@@ -1162,7 +1193,7 @@ export function createKnowledgeGraph(deps: KnowledgeGraphDeps) {
     const fact = (k: string, v: string) => { if (v) facts.append(el("dt", k), el("dd", v)); };
     const raw = n.id.slice(n.id.indexOf(":") + 1);
     if (n.kind !== "more" && raw !== n.label) fact("ID", raw);
-    fact("Recorded in", n.sources.map((s) => s === "loom" ? "connected Loom" : s === "imported" ? "imported traces" : s === "lineage" ? "Loom session lineage" : "vault note").join(", "));
+    fact("Recorded in", n.sources.map((s) => s === "loom" ? "connected Loom" : s === "imported" ? "stored traces (loom.db)" : s === "lineage" ? "Loom session lineage" : "vault note").join(", "));
     const parentOf = m.edges.find((e) => e.kind === "parent" && e.to === n.id)?.from;
     const childrenOf = m.edges.filter((e) => e.kind === "parent" && e.from === n.id).map((e) => e.to);
     if (n.kind === "session") {
@@ -1408,24 +1439,20 @@ export function createKnowledgeGraph(deps: KnowledgeGraphDeps) {
   function flowTools(flow: Flow | null): HTMLElement | null {
     if (!flow?.nodes.length) return null;
     const tools = el("div", "", "kg-flow-tools");
-    const levels = el("div", "", "kg-seg"); levels.setAttribute("role", "radiogroup"); levels.setAttribute("aria-label", "Detail level");
-    for (const l of ["overview", "operations", "all"] as FlowLevel[]) {
-      const b = btn(FLOW_LEVEL_LABEL[l], () => { if (level === l) return; level = l; draw(); }, "kg-seg-btn");
-      b.setAttribute("role", "radio"); b.setAttribute("aria-checked", String(level === l));
-      b.title = l === "overview" ? "Agent, LLM, tool and memory operations; internal steps folded" : l === "operations" ? "Repeated low-level spans folded" : "Every recorded span";
-      levels.append(b);
-    }
-    tools.append(levels);
-    tools.append(
-      btn("Collapse all", () => { branches.clear(); expanded.clear(); disconnected = false; draw(); }, "kg-seg-btn"),
-      btn("Expand all", () => {
+    const collapse = btn("Collapse all", () => { branches.clear(); expanded.clear(); disconnected = false; draw(); }, "kg-seg-btn");
+    collapse.title = "Fold internal steps (storage, messaging, bookkeeping) back into groups";
+    const expand = btn("Expand all", () => {
         const data = loadedTrace?.data;
         if (!data) return;
         for (const s of data.spans) expanded.add(`group:${s.id}`);
         const full = buildFlow(data, expanded, level);
         for (const n of full.nodes) branches.add(n.id);
         disconnected = true; draw();
-      }, "kg-seg-btn"),
+      }, "kg-seg-btn");
+    expand.title = "Show every recorded span";
+    tools.append(
+      collapse,
+      expand,
       btn("Reset view", () => { branches.clear(); expanded.clear(); disconnected = false; flowSel = null; view = null; draw(); }, "kg-seg-btn"),
     );
     if (flow.failed.length) {
@@ -1503,6 +1530,13 @@ export function createKnowledgeGraph(deps: KnowledgeGraphDeps) {
       if (root) fact("Started", formatTraceStart(root.start_time_us));
       fact("Span time sum", formatTraceSumDuration(recordedTraceDurationUs(data)));
       fact("Spans", (flow?.spans ?? 0).toLocaleString());
+      if (flow) {
+        const integrity = flowIntegrity(data, flow);
+        if (integrity.missingParents.length) fact("Missing recorded parents",
+          `${integrity.missingParents.length} spans refer to parent IDs absent from this loaded trace; no links invented`);
+        if (integrity.invalidAncestry.length) fact("Invalid recorded ancestry",
+          `${integrity.invalidAncestry.length} self/cyclic or cycle-dependent parent links not drawn`);
+      }
       if (liveTraceRootOnly(data, source)) {
         fact("Trace completeness", "Incomplete — only the root span was returned; no child spans were recorded for this execution.");
       }
@@ -1654,5 +1688,14 @@ export function createKnowledgeGraph(deps: KnowledgeGraphDeps) {
     return sec;
   }
 
-  return { render, reload: () => load(true), openRecordedTrace };
+  /** A conversation recorded a new trace: reload what the graph shows now if
+      it is on screen, else on its next showing. */
+  function tracesChanged() {
+    if (!host?.isConnected || host.closest("[hidden]")) { stale = true; return; }
+    if (path.length) { stale = true; void loadProject(); return; }
+    if (loading) { stale = true; return; }
+    load(true);
+  }
+
+  return { render, reload: () => load(true), openRecordedTrace, tracesChanged };
 }
