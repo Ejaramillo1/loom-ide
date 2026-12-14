@@ -4,6 +4,12 @@ import { listKnowledge, readKnowledge, createKnowledge, saveKnowledge, relateKno
   type KnowledgeListing, type KnowledgeNote, type KnowledgeEdge, type KnowledgeDetail, type KnowledgeAudit, type VaultSignature } from "./api";
 
 type Tab = "graph" | "canvas" | "notes" | "patterns" | "skills" | "evidence" | "review" | "activity";
+/** Create an SVG element with attributes. Shared by the Knowledge and execution graphs. */
+export function svgNode(tag: string, attrs: Record<string, string>) {
+  const node = document.createElementNS("http://www.w3.org/2000/svg", tag);
+  for (const [key, value] of Object.entries(attrs)) node.setAttribute(key, value);
+  return node;
+}
 export function matchingNotes(notes: KnowledgeNote[], query: string, kind = "", folder = "") {
   const q = query.trim().toLowerCase();
   return notes.filter(n => (!kind || n.meta.kind === kind) && (!folder || n.path.startsWith(`${folder}/`)) &&
@@ -34,7 +40,7 @@ function select(label: string, values: string[], value: string, all?: string) {
 }
 const time = (value: number) => new Date(value * 1000).toLocaleString();
 
-export function installKnowledge(navigate: () => void, pendingChanged: (count: number, failed: boolean) => void, onWatcherRefresh?: () => void, openEvidence?: (container: HTMLElement) => void, classify?: (skillName: string) => Promise<unknown>) {
+export function installKnowledge(navigate: () => void, pendingChanged: (count: number, failed: boolean) => void, onWatcherRefresh?: () => void, openEvidence?: (container: HTMLElement) => void, classify?: (skillName: string) => Promise<unknown>, mountGraph?: (parent: HTMLElement, notes: KnowledgeNote[], edges: KnowledgeEdge[]) => void, onTabChange?: (tab: string) => void) {
   const host = document.querySelector<HTMLElement>("#view-knowledge")!;
   const content = host.querySelector<HTMLElement>("#knowledge-content")!;
   const notice = host.querySelector<HTMLElement>("#knowledge-notice")!;
@@ -118,7 +124,7 @@ export function installKnowledge(navigate: () => void, pendingChanged: (count: n
     }).catch(() => { /* watcher failures are silent; the refresh button still works */ });
   }, 3000);
   function empty(text: string) { content.append(el("p", text, "knowledge-empty")); }
-  function openTab(next: Tab) { navigate(); tab = next; render(); }
+  function openTab(next: Tab) { navigate(); tab = next; onTabChange?.(next); render(); }
   for (const [id, label] of [["graph", "Graph"], ["canvas", "Canvas"], ["notes", "Notes"], ["patterns", "Patterns"], ["skills", "Skills"], ["evidence", "Evidence"], ["review", "Memory garden"], ["activity", "Activity"]] as const) {
     const b = button(label, () => openTab(id), "knowledge-tab"); b.dataset.tab = id; tabs.append(b);
   }
@@ -138,6 +144,9 @@ export function installKnowledge(navigate: () => void, pendingChanged: (count: n
   function render() {
     for (const b of tabs.querySelectorAll<HTMLButtonElement>("button")) { b.classList.toggle("active", b.dataset.tab === tab); b.setAttribute("aria-pressed", String(b.dataset.tab === tab)); }
     document.querySelector<HTMLElement>("#knowledge-search-slot")!.hidden = tab !== "notes";
+    // The graph fills its part of the unified header; other tabs leave it empty.
+    const graphHead = document.querySelector<HTMLElement>("#knowledge-graph-head");
+    if (graphHead && tab !== "graph") { graphHead.hidden = true; graphHead.replaceChildren(); }
     content.replaceChildren();
     if (!data) { empty("Load your markdown vault to begin."); return; }
     if (tab === "activity") { auditRows(data.activity, content); return; }
@@ -328,13 +337,11 @@ export function installKnowledge(navigate: () => void, pendingChanged: (count: n
       dialog.append(pre);
     }
   }
-  function svgNode(tag: string, attrs: Record<string, string>) {
-    const node = document.createElementNS("http://www.w3.org/2000/svg", tag);
-    for (const [key, value] of Object.entries(attrs)) node.setAttribute(key, value);
-    return node;
-  }
   function renderGraph(parent = content, compact = false) {
     if (!data) return;
+    // The full tab shows notes together with the recorded execution graph;
+    // the compact bench preview keeps the notes-only radial view.
+    if (!compact && mountGraph) { mountGraph(parent, data.notes, data.edges); return; }
     if (!data.notes.length) { parent.append(el("p", "No notes yet. Open Knowledge to create a note or sync from Loom.", "knowledge-empty")); return; }
     const nodes = graphLayout(data.notes, data.edges, focus);
     const edges = data.edges.filter(e => nodes.some(n => n.note.meta.id === e.from) && nodes.some(n => n.note.meta.id === e.to));
@@ -505,5 +512,5 @@ export function installKnowledge(navigate: () => void, pendingChanged: (count: n
   return { refresh, newNote, openNote, showNotes: () => openTab("notes"), search: (value: string) => { query = value; if (tab === "notes") render(); },
     searchResults: (value: string) => data ? matchingNotes(data.notes, value) : [], isDialogOpen: () => dialog.open,
     notifySkillProgress: (text: string) => { showNotice(text); },
-    showEvidence: () => openTab("evidence") };
+    showEvidence: () => openTab("evidence"), showGraph: () => openTab("graph") };
 }

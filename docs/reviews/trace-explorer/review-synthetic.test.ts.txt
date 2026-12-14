@@ -1,0 +1,196 @@
+// Adversarial review — SYNTHETIC edge cases. Passing here says nothing about production telemetry.
+import { describe, expect, it } from "vitest";
+import type { Trace, TraceSpan } from "./api";
+import { buildFlow, classifySpan, flowRelated } from "./trace-flow";
+import { inspectSemantics, recordedLinks, toolRelations } from "./span-semantics";
+
+let t = 0;
+const sp = (id: string, parent: string, name: string, attributes: Record<string, string> = {}, status = "unset", start?: number, dur = 5): TraceSpan => {
+  const s = start ?? ++t * 10;
+  return { id, parent_id: parent, name, start_time_us: s, end_time_us: s + dur, duration_us: dur, status, attributes };
+};
+const tr = (spans: TraceSpan[]): Trace => ({ id: "t", session_id: "s", spans, total_duration_ms: 1 });
+const TOOL = { "openinference.span.kind": "TOOL" };
+const LLM = { "openinference.span.kind": "LLM" };
+const items = (s: TraceSpan) => inspectSemantics(s).sections.flatMap((x) => x.items.map((i) => ({ ...i, section: x.title })));
+
+describe("SYN-1 tool-call ID correlation", () => {
+  it("substring IDs: toolu_1 must not link to an LLM carrying toolu_12", () => {
+    t = 0;
+    const spans = [
+      sp("req", "", "llm.completion", { ...LLM, "llm.output_messages.0.message.tool_calls.0.tool_call.id": "toolu_12" }),
+      sp("tool", "", "agent.tool_execution", { ...TOOL, "gen_ai.tool.call.id": "toolu_1", "output.value": "result text here" }),
+    ];
+    const r = toolRelations(spans[1], tr(spans))!;
+    expect(r.requester.state).toBe("unknown"); // FAILS if substring match links toolu_1 → toolu_12
+  });
+  it("retries: two tool spans sharing an ID both get linked to one consumer (ambiguity not surfaced)", () => {
+    t = 0;
+    const spans = [
+      sp("try1", "", "agent.tool_execution", { ...TOOL, "gen_ai.tool.call.id": "toolu_A", "output.value": "attempt one failed" }, "error"),
+      sp("try2", "", "agent.tool_execution", { ...TOOL, "gen_ai.tool.call.id": "toolu_A", "output.value": "attempt two ok....." }),
+      sp("cons", "", "llm.completion", { ...LLM, "llm.input_messages.3.message.tool_call_id": "toolu_A" }),
+    ];
+    const links = recordedLinks(tr(spans));
+    // Report: both attempts are drawn as verified "Call ID link" to the consumer.
+    expect(links.filter((l) => l.to === "cons").map((l) => l.from).sort()).toEqual(["try1"]); // expected: only the consumed attempt, or an ambiguity marker
+  });
+  it("parallel same-name tools: name hint picks the last LLM in ARRAY order, not time order", () => {
+    t = 0;
+    const late = sp("late", "", "llm.completion", { ...LLM, "loom.llm.tool_calls.names": '["search"]' }, "unset", 50);
+    const early = sp("early", "", "llm.completion", { ...LLM, "loom.llm.tool_calls.names": '["search"]' }, "unset", 10);
+    const tool = sp("tool", "", "agent.tool_execution", { ...TOOL, "tool.name": "search" }, "unset", 60);
+    const r = toolRelations(tool, tr([late, early, tool]))!;
+    expect(r.requester.hints[0]?.span.id).toBe("late"); // FAILS: unsorted input picks "early"
+  });
+  it("same-start consumer: an LLM that starts at the same microsecond is accepted as both requester and consumer", () => {
+    const both = sp("both", "", "llm.completion", { ...LLM, "llm.output_messages.0.message.tool_calls.0.tool_call.id": "toolu_Z", "llm.input_messages.0.message.tool_call_id": "toolu_Z" }, "unset", 100);
+    const tool = sp("tool", "", "agent.tool_execution", { ...TOOL, "gen_ai.tool.call.id": "toolu_Z", "output.value": "xxxxxxxxxx" }, "unset", 100);
+    const r = toolRelations(tool, tr([both, tool]))!;
+    expect(r.requester.spans.map((s) => s.id).filter((id) => r.consumer.spans.some((c) => c.id === id))).toEqual([]);
+  });
+});
+
+describe("SYN-2 graph structure", () => {
+  it("parent outside the dataset: span becomes an unmarked root (no 'parent missing' state)", () => {
+    t = 0;
+    const f = buildFlow(tr([sp("a", "", "agent.chat", {}, "ok"), sp("orph", "NOT_LOADED", "llm.completion", LLM)]));
+    expect(f.parents.get("orph")).toBe("NOT_LOADED"); // FAILS: parents map says undefined == "trace root"
+  });
+  it("circular parents do not hang and do not drop spans", () => {
+    t = 0;
+    const f = buildFlow(tr([sp("r", "", "agent.chat"), sp("x", "y", "llm.completion", LLM), sp("y", "x", "llm.completion", LLM)]));
+    const shown = new Set(f.nodes.filter((n) => n.span).map((n) => n.span!.id));
+    expect(shown.has("x") && shown.has("y")).toBe(true);
+  });
+  it("recorded containment root→LLM2 is preserved as a 'contains' edge", () => {
+    t = 0;
+    const f = buildFlow(tr([sp("a", "", "agent.chat", {}, "ok"), sp("l1", "a", "llm.completion", LLM), sp("l2", "a", "llm.completion", LLM)]));
+    const e = f.edges.filter((x) => x.to === "span:l2");
+    expect(e.some((x) => x.from === "span:a" && x.rel === "contains")).toBe(true); // FAILS: l1→l2 "order" replaces it
+  });
+  it("Input stop: edge to spine[0] is labelled data even when input.value is on a later spine span", () => {
+    t = 0;
+    const f = buildFlow(tr([sp("a", "", "agent.chat"), sp("l1", "a", "llm.completion", { ...LLM, "input.value": "hi" })]));
+    const e = f.edges.find((x) => x.from === "input")!;
+    const inputNode = f.nodes.find((n) => n.id === "input")!;
+    expect({ to: e.to, rel: e.rel, owner: inputNode.span!.id }).toEqual({ to: "span:l1", rel: "data", owner: "l1" }); // FAILS: drawn to span:a as data
+  });
+  it("hidden failure: loom.success=false with unset status is counted as failed", () => {
+    t = 0;
+    const f = buildFlow(tr([sp("a", "", "agent.chat", {}, "ok"), sp("s", "a", "session_store.save_tool_execution", { "loom.success": "false" })]));
+    expect(f.failed).toContain("s"); // FAILS
+  });
+  it("failed child under ok parent: trace status 'failed' though root completed ok (no distinction)", () => {
+    t = 0;
+    const f = buildFlow(tr([sp("a", "", "agent.chat", {}, "ok"), sp("tool", "a", "agent.tool_execution", TOOL, "error")]));
+    expect(f.status).toBe("failed"); // documents behaviour: recovered tool error ⇒ whole trace 'failed'
+  });
+  it("delegation is inferred from differing agent names with no delegation evidence", () => {
+    t = 0;
+    const f = buildFlow(tr([sp("a", "", "agent.chat", { "agent.name": "alpha" }), sp("l", "a", "llm.completion", { ...LLM, "agent.name": "beta" })]));
+    expect(f.edges.some((e) => e.rel === "delegates")).toBe(false); // FAILS: drawn as Delegates
+  });
+  it("tool span with phoenix.span_kind=UNKNOWN (12 real spans) is classified as a tool", () => {
+    expect(classifySpan({ name: "agent.tool_execution", attributes: { "phoenix.span_kind": "UNKNOWN", "loom.tool_name": "x" } })).toBe("tool"); // FAILS → agent
+  });
+  it("non-contiguous group: members interleaved with another span keep chronology", () => {
+    t = 0;
+    const f = buildFlow(tr([
+      sp("a", "", "agent.chat"), sp("s1", "a", "session_store.save_message"), sp("tool", "a", "agent.tool_execution", TOOL), sp("s2", "a", "session_store.save_message"),
+    ]));
+    const g = f.nodes.find((n) => n.kind === "group");
+    const tool = f.nodes.find((n) => n.id === "span:tool")!;
+    // group placed where s1 started; s2 (after tool) is hidden inside it — chronology lost
+    expect(g && g.col <= tool.col && g.members!.some((m) => m.id === "s2")).toBe(false);
+  });
+  it("group containing a failed descendant shows failures", () => {
+    t = 0;
+    const f = buildFlow(tr([sp("a", "", "agent.chat"), sp("s1", "a", "session_store.save_message"), sp("s2", "a", "session_store.save_message"), sp("x", "s2", "sqlite.exec", {}, "error")]));
+    expect(f.nodes.find((n) => n.kind === "group")?.failures).toBe(1);
+  });
+  it("out-of-order input arrays produce the same flow", () => {
+    t = 0;
+    const s = [sp("a", "", "agent.chat"), sp("l1", "a", "llm.completion", LLM), sp("tool", "a", "agent.tool_execution", TOOL), sp("l2", "a", "llm.completion", LLM)];
+    const k = (f: ReturnType<typeof buildFlow>) => f.nodes.map((n) => `${n.id}@${n.col},${n.row}`).sort().join("|");
+    expect(k(buildFlow(tr([...s].reverse())))).toBe(k(buildFlow(tr(s))));
+  });
+  it("Output ending 'returned' is asserted for any trace with output.value", () => {
+    t = 0;
+    const f = buildFlow(tr([sp("a", "", "learning_agent.run_analysis", { "output.value": "x" })]));
+    expect(f.nodes.find((n) => n.id === "output")?.ending).not.toBe("returned"); // FAILS: no caller evidence
+  });
+  it("leaf ending says 'Completed' for a span with unset status", () => {
+    t = 0;
+    const f = buildFlow(tr([sp("a", "", "agent.chat"), sp("l", "a", "llm.completion", LLM)]));
+    expect(f.nodes.find((n) => n.id === "span:l")?.ending).toBe("leaf"); // text = "Completed with no recorded child spans" while status unset
+  });
+});
+
+describe("SYN-3 inspector normalization", () => {
+  it("provider aws vs aws.bedrock is not a conflict (OpenInference enum vs GenAI name)", () => {
+    const p = items(sp("l", "", "llm.completion", { ...LLM, "llm.provider": "aws", "gen_ai.provider.name": "aws.bedrock" })).find((i) => i.label === "Provider")!;
+    expect(p.conflicts).toBeUndefined(); // FAILS
+  });
+  it("input.value vs gen_ai.prompt (last message vs message.preview) are different fields, not aliases", () => {
+    const i = items(sp("l", "", "llm.completion", { ...LLM, "input.value": "tool: {}", "gen_ai.prompt": "Hi" })).filter((x) => x.section === "Input");
+    expect(i.length).toBe(2); // FAILS: merged into one 'Input' row with a conflict
+  });
+  it("cache write only (Loom omits cache_read when 0): arithmetic still recognised", () => {
+    const tok = items(sp("l", "", "llm.completion", { ...LLM, "gen_ai.usage.input_tokens": "5", "llm.token_count.prompt": "105", "gen_ai.usage.cache_creation.input_tokens": "100" }))
+      .filter((x) => x.section === "Token usage");
+    expect(tok.some((x) => x.conflicts)).toBe(false); // FAILS: cache=NaN ⇒ conflict
+  });
+  it("explicit zero vs missing are distinguishable", () => {
+    const z = items(sp("l", "", "llm.completion", { ...LLM, "gen_ai.usage.output_tokens": "0" })).find((i) => i.label === "Output tokens");
+    const m = items(sp("l", "", "llm.completion", { ...LLM })).find((i) => i.label === "Output tokens");
+    expect([z?.value, m]).toEqual(["0", undefined]);
+  });
+  it("empty string attribute is not silently discarded", () => {
+    const all = items(sp("a", "", "agent.chat", { "gen_ai.agent.id": "" }));
+    expect(all.some((i) => i.keys.includes("gen_ai.agent.id"))).toBe(true);
+  });
+  it("found=false + loom.success=true yields an explicit combined outcome", () => {
+    const all = items(sp("t", "", "agent.tool_execution", { ...TOOL, "loom.success": "true", "loom.found": "false" }));
+    expect(all.some((i) => /not found|did not find/i.test(`${i.label} ${i.value} ${i.note ?? ""}`))).toBe(true); // FAILS: two unrelated rows
+  });
+  it("every attribute key appears in some row (no silent loss) incl. malformed JSON and unicode", () => {
+    const a = { "input.value": "{bad json", "x.y": "ünïcødé ⏳", "loom.recall.query": "[1,2", "llm.input_messages.0.message.role": "user" };
+    const keys = new Set(items(sp("l", "", "llm.completion", { ...LLM, ...a })).flatMap((i) => i.keys));
+    for (const k of Object.keys(a)) expect(keys.has(k)).toBe(true);
+  });
+  it("conflicting cost aliases are reported, not silently first-wins", () => {
+    const c = items(sp("l", "", "llm.completion", { ...LLM, "llm.cost.total": "0.5", "gen_ai.usage.cost": "0.7" })).find((i) => i.label === "Cost (USD)")!;
+    expect(c.conflicts?.length).toBe(2);
+  });
+  it("kindOf and classifySpan agree for shared_memory.get", () => {
+    const s = sp("m", "", "shared_memory.get", { "openinference.span.kind": "CHAIN" });
+    expect([inspectSemantics(s).kind, classifySpan(s)]).toEqual(["memory", "memory"]); // FAILS: graph says other
+  });
+});
+
+describe("SYN-4 scale", () => {
+  const big = (n: number, fanout: boolean) => {
+    const spans: TraceSpan[] = [sp("root", "", "agent.chat", {}, "ok", 0, 10 ** 9)];
+    for (let i = 0; i < n; i++) {
+      const parent = fanout ? "root" : i === 0 ? "root" : `s${i - 1}`;
+      const kind = i % 5 === 0 ? "llm.completion" : i % 5 === 1 ? "agent.tool_execution" : i % 5 === 2 ? "session_store.save_message" : i % 5 === 3 ? "sqlite.exec" : "graph_memory.recall";
+      spans.push(sp(`s${i}`, parent, kind, kind === "llm.completion" ? LLM : kind === "agent.tool_execution" ? { ...TOOL, "gen_ai.tool.call.id": `toolu_${i}`, "output.value": `out ${i} xxxxxxxx` } : {}, i % 97 === 0 ? "error" : "unset", i + 1));
+    }
+    return tr(spans);
+  };
+  for (const [n, fan] of [[1000, true], [5000, true], [2000, false]] as [number, boolean][]) {
+    it(`buildFlow ${n} spans ${fan ? "flat fan-out" : "deep chain"}`, () => {
+      const T = big(n, fan);
+      const t0 = performance.now();
+      let f; let err = "";
+      try { f = buildFlow(T); } catch (e) { err = String(e).slice(0, 120); }
+      const t1 = performance.now();
+      let rel = 0;
+      if (f) { const a = performance.now(); flowRelated(f, f.nodes[Math.floor(f.nodes.length / 2)].id); rel = performance.now() - a; }
+      const a2 = performance.now(); recordedLinks(T); const links = performance.now() - a2;
+      console.log(`PERF n=${n} ${fan ? "fan" : "chain"} buildFlow=${(t1 - t0).toFixed(0)}ms nodes=${f?.nodes.length} flowRelated=${rel.toFixed(1)}ms recordedLinks=${links.toFixed(0)}ms err=${err}`);
+      expect(err).toBe("");
+    }, 120000);
+  }
+});

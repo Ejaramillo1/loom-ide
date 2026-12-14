@@ -5,6 +5,8 @@ export interface AppMenuAction {
   checked?: () => boolean;
   radio?: boolean;
   description?: string;
+  /** Display hint for an existing keyboard shortcut, e.g. "Ctrl+K". */
+  shortcut?: string;
 }
 
 export interface AppMenuGroup {
@@ -57,6 +59,17 @@ export function installAppMenu(root: HTMLElement, groups: AppMenuGroup[]) {
       button.setAttribute("role", item.radio ? "menuitemradio" : item.checked ? "menuitemcheckbox" : "menuitem");
       if (item.checked) button.setAttribute("aria-checked", String(item.checked()));
       button.textContent = item.label;
+      if (item.shortcut) {
+        const label = document.createElement("span");
+        label.className = "app-menu-label";
+        label.textContent = item.label;
+        const hint = document.createElement("kbd");
+        hint.className = "app-menu-shortcut";
+        hint.textContent = item.shortcut;
+        hint.setAttribute("aria-hidden", "true");
+        button.replaceChildren(label, hint);
+        button.setAttribute("aria-keyshortcuts", item.shortcut.replace(/Ctrl/g, "Control"));
+      }
       if (item.description) button.title = item.description;
       button.addEventListener("click", async () => {
         close();
@@ -132,18 +145,45 @@ export function installAppMenu(root: HTMLElement, groups: AppMenuGroup[]) {
     root.append(container);
   });
   root.append(status);
+  // Remember where focus came from so Esc on an idle menubar can return it.
+  let returnFocus: HTMLElement | null = null;
+  function focusBar() {
+    const active = document.activeElement;
+    if (!(active instanceof Node && root.contains(active))) returnFocus = active as HTMLElement | null;
+    triggers[0]?.focus();
+  }
+  function leaveBar() {
+    close();
+    const target = returnFocus?.isConnected ? returnFocus : null;
+    returnFocus = null;
+    if (target) target.focus();
+    else (document.activeElement as HTMLElement | null)?.blur();
+  }
+  // A bare Alt tap (press and release with no other key) toggles menubar focus.
+  let altTap = false;
   document.addEventListener("keydown", (event) => {
+    altTap = event.key === "Alt" && !event.ctrlKey && !event.metaKey && !event.shiftKey && !event.repeat;
     if (event.key === "F10" && !event.shiftKey) {
       event.preventDefault();
-      triggers[0]?.focus();
+      if (root.contains(document.activeElement)) leaveBar();
+      else focusBar();
     } else if (event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey) {
       const index = groups.findIndex((group) => group.label[0].toLowerCase() === event.key.toLowerCase());
       if (index >= 0) {
         event.preventDefault();
+        if (!root.contains(document.activeElement)) returnFocus = document.activeElement as HTMLElement | null;
         open(index, "first");
       }
     }
   });
+  document.addEventListener("keyup", (event) => {
+    if (event.key !== "Alt" || !altTap) return;
+    altTap = false;
+    event.preventDefault();
+    if (root.contains(document.activeElement)) leaveBar();
+    else focusBar();
+  });
+  document.addEventListener("pointerdown", () => { altTap = false; }, true);
   document.addEventListener("pointerdown", (event) => {
     if (event.target instanceof Node && !root.contains(event.target)) close();
   });
@@ -152,6 +192,10 @@ export function installAppMenu(root: HTMLElement, groups: AppMenuGroup[]) {
       event.preventDefault();
       event.stopPropagation();
       close(true);
+    } else if (event.key === "Escape" && triggers.includes(document.activeElement as HTMLButtonElement)) {
+      event.preventDefault();
+      event.stopPropagation();
+      leaveBar();
     } else if (event.key === "Tab") close();
   });
   root.addEventListener("focusout", (event) => {
@@ -172,8 +216,12 @@ export function textEditingActions(): AppMenuAction[] {
   });
   const available = () => target?.isConnected && target.offsetParent !== null && !target.disabled;
   const selected = () => target?.selectionStart !== target?.selectionEnd;
+  const shortcuts: Record<string, string> = {
+    Undo: "Ctrl+Z", Redo: "Ctrl+Y", Cut: "Ctrl+X", Copy: "Ctrl+C", Paste: "Ctrl+V", "Select all": "Ctrl+A",
+  };
   return ["Undo", "Redo", "Cut", "Copy", "Paste", "Select all"].map((label) => ({
     label,
+    shortcut: shortcuts[label],
     disabled: () => !available() || (label !== "Copy" && label !== "Select all" && target!.readOnly)
       || ((label === "Copy" || label === "Cut") && !selected()),
     run: async () => {
