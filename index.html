@@ -224,28 +224,35 @@
               <div id="feed-list" class="scroll-list"></div>
             </div>
 
-            <div id="view-executions" class="view view-executions" hidden>
-              <div class="mode-head">
-                <div>
-                  <h2>Executions</h2>
-                  <p>Traces Loom recorded. Open one to draw its spans left to right; nothing is inferred.</p>
+            <div id="view-knowledge" class="view view-knowledge" hidden>
+              <header class="knowledge-head">
+                <div class="knowledge-head-row">
+                  <h2>Knowledge</h2>
+                  <nav id="knowledge-tabs" class="knowledge-tabs" aria-label="Knowledge views"></nav>
+                  <div id="knowledge-search-slot" class="knowledge-search-slot" hidden></div>
+                  <div class="knowledge-tools knowledge-head-actions">
+                    <button id="knowledge-new" type="button" class="btn">New note</button>
+                    <button id="knowledge-sync" type="button" class="btn ghost">Sync from Loom</button>
+                    <button id="knowledge-refresh" type="button" class="btn ghost" title="Refresh knowledge from the vault">Refresh vault</button>
+                  </div>
                 </div>
-                <div class="knowledge-tools executions-tools">
-                  <form id="executions-trace-form" class="executions-trace-form" autocomplete="off">
-                    <label for="executions-trace-id">Trace ID</label>
-                    <input id="executions-trace-id" maxlength="128" spellcheck="false" placeholder="Paste a trace ID">
-                    <button type="submit" class="btn ghost">Open trace</button>
-                  </form>
-                  <form id="trace-source-form" class="executions-trace-form" autocomplete="off">
-                    <label for="trace-source">Trace source</label>
-                    <input id="trace-source" maxlength="64" spellcheck="false" placeholder="Connected Loom" title="Enter archive for saved traces, or a loopback Loom HTTP address such as 127.0.0.1:15306. Empty uses the connected Loom.">
-                    <button type="submit" class="btn ghost">Use</button>
-                  </form>
-                  <button id="trace-browser-refresh" type="button" class="btn ghost">Refresh</button>
+                <div id="knowledge-graph-head" class="knowledge-graph-head" role="region" aria-label="Graph sources and controls" hidden></div>
+              </header>
+              <p id="knowledge-notice" class="knowledge-notice" role="status" hidden></p>
+              <!-- Graph companions: recorded trace discovery and authenticated durable history.
+                   These are not independent workspace destinations. -->
+              <section id="graph-browser" class="graph-companion graph-browser" aria-label="Find recorded traces" hidden>
+                <div class="graph-companion-heading">
+                  <div><h3>Find traces</h3><p>Search the recorded index; selecting a trace opens it on the Graph.</p></div>
+                  <button type="button" id="graph-browser-close" class="btn ghost" aria-label="Close trace search">Close</button>
                 </div>
-              </div>
-              <p id="trace-source-hint" class="trace-source-hint" role="status"></p>
-              <p id="trace-browser-status" class="trace-browser-status" role="status"></p>
+                <form id="graph-trace-form" class="graph-trace-form" autocomplete="off">
+                  <label for="graph-trace-id">Trace ID</label>
+                  <input id="graph-trace-id" maxlength="128" spellcheck="false" placeholder="Paste an exact trace ID">
+                  <button type="submit" class="btn ghost">Open on Graph</button>
+                  <button type="button" id="trace-browser-refresh" class="btn ghost">Refresh</button>
+                </form>
+                <p id="trace-browser-status" class="trace-browser-status" role="status"></p>
               <div class="trace-browser">
                 <aside class="trace-browser-groups" aria-label="Trace groups">
                   <section>
@@ -287,7 +294,13 @@
                   </div>
                 </section>
               </div>
-              <details class="trajectory-gateway">
+              </section>
+              <section id="graph-history" class="graph-companion graph-history" aria-label="Durable trajectory history" hidden>
+                <div class="graph-companion-heading">
+                  <div><h3>Durable history</h3><p>Recorded run/session event sequences; independent from timed span ancestry.</p></div>
+                  <button type="button" id="graph-history-close" class="btn ghost">Return to Graph</button>
+                </div>
+              <details class="trajectory-gateway" open>
                 <summary><span class="trajectory-gateway-title">Retained trajectory history</span> <span id="trajectory-status" role="status" class="trajectory-gateway-note">Select a project to load retained history.</span></summary>
                 <div class="trajectory-gateway-tools">
                   <label for="trajectory-project">Project</label>
@@ -321,23 +334,8 @@
                 </section>
               </div>
               </details>
-            </div>
 
-            <div id="view-knowledge" class="view view-knowledge" hidden>
-              <header class="knowledge-head">
-                <div class="knowledge-head-row">
-                  <h2>Knowledge</h2>
-                  <nav id="knowledge-tabs" class="knowledge-tabs" aria-label="Knowledge views"></nav>
-                  <div id="knowledge-search-slot" class="knowledge-search-slot" hidden></div>
-                  <div class="knowledge-tools knowledge-head-actions">
-                    <button id="knowledge-new" type="button" class="btn">New note</button>
-                    <button id="knowledge-sync" type="button" class="btn ghost">Sync from Loom</button>
-                    <button id="knowledge-refresh" type="button" class="btn ghost" title="Refresh knowledge from the vault">Refresh vault</button>
-                  </div>
-                </div>
-                <div id="knowledge-graph-head" class="knowledge-graph-head" role="region" aria-label="Graph sources and controls" hidden></div>
-              </header>
-              <p id="knowledge-notice" class="knowledge-notice" role="status" hidden></p>
+              </section>
               <div id="knowledge-content" class="knowledge-content"></div>
             </div>
             <div id="view-artifacts" class="view view-list" hidden>
