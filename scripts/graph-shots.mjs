@@ -331,7 +331,6 @@ async function walk(vp, width, height) {
   const manyChildren = richest.spans.find(parent => richest.spans.filter(child => child.parent_id === parent.id).length > 8);
   if (manyChildren) {
     const children = richest.spans.filter(child => child.parent_id === manyChildren.id).sort((a, b) => a.start_time_us - b.start_time_us);
-    await evaluate(`[...document.querySelectorAll('.kg-flow-tools button')].find(b => b.textContent === 'All spans').click()`);
     await evaluate(`[...document.querySelectorAll('.kg-flow-tools button')].find(b => b.textContent === 'Expand all').click()`);
     const node = `.kg-graph [data-flow-id="span:${manyChildren.id}"]:not(.kg-backdrop)`;
     await waitFor(`!!document.querySelector(${JSON.stringify(node)})`, 'parent with many children');
@@ -352,7 +351,7 @@ async function walk(vp, width, height) {
       if (await evaluate(`document.querySelector('.kg-flow-node.kg-selected:not(.kg-backdrop)')?.dataset.flowId`) !== `span:${children.at(-1).id}`)
         failures.push(`${vp}/children-disclosure: last child did not open`);
     }
-    await evaluate(`[...document.querySelectorAll('.kg-flow-tools button')].find(b => b.textContent === 'Operations').click()`);
+    await evaluate(`[...document.querySelectorAll('.kg-flow-tools button')].find(b => b.textContent === 'Collapse all').click()`);
     await evaluate(`[...document.querySelectorAll('.kg-flow-tools button')].find(b => b.textContent === 'Expand all').click()`);
   }
 
@@ -414,7 +413,6 @@ async function walk(vp, width, height) {
     }
     // Span events: every span that records events renders each one (name, offset, attributes) in its inspector.
     if (vp === 'desktop' && richest.spans.some(s => s.events?.length)) {
-      await evaluate(`[...document.querySelectorAll('.kg-seg-btn')].find(b => b.textContent === 'All spans')?.click()`);
       let recorded = 0, rendered = 0, unreachable = [];
       for (const s of richest.spans.filter(x => x.events?.length)) {
         recorded += s.events.length;
@@ -432,14 +430,14 @@ async function walk(vp, width, height) {
       if (await evaluate(`!!${card}?.checkVisibility()`)) await key('Escape');
       eventChecks.push({ vp, recorded, rendered, unreachable });
       console.log(`${vp} span events: rendered ${rendered} of ${recorded} recorded${unreachable.length ? `; no stop for ${unreachable.join(', ')}` : ''}`);
-      if (unreachable.length) failures.push(`${vp}/events: spans with events have no stop at All spans: ${unreachable.join(', ')}`);
+      if (unreachable.length) failures.push(`${vp}/events: spans with events have no stop after Expand all: ${unreachable.join(', ')}`);
     }
     if (await evaluate(`!!document.querySelector('.kg-restore')`)) await evaluate(`document.querySelector('.kg-restore').click()`);
-    for (const [step, label] of [['7f-level-overview', 'Overview'], ['7g-level-all', 'All spans'], ['7h-level-operations', 'Operations']]) {
-      await evaluate(`[...document.querySelectorAll('.kg-seg-btn')].find(b => b.textContent === '${label}').click()`);
-      await waitFor(`[...document.querySelectorAll('.kg-seg-btn[aria-checked="true"]')].some(b => b.textContent === '${label}')`, `${label} level`);
+    // One trace view: folded (internal steps grouped) and fully expanded (every span).
+    for (const [step, label] of [['7f-collapsed', 'Collapse all'], ['7g-expanded', 'Expand all']]) {
+      await evaluate(`[...document.querySelectorAll('.kg-flow-tools button')].find(b => b.textContent === '${label}').click()`);
       console.log(`${vp} ${label}: ${await evaluate(`document.querySelectorAll('.kg-graph .kg-flow-node').length`)} stops`);
-      if (vp === 'desktop' || label !== 'Operations') await capture(vp, step, { flow: true, card: false, visibleFlow: true });
+      await capture(vp, step, { flow: true, card: false, visibleFlow: true });
     }
     if (await evaluate(`!!document.querySelector('.kg-fail-nav')`)) {
       await evaluate(`[...document.querySelectorAll('.kg-fail-nav button')].pop().click()`);

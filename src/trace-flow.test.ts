@@ -766,3 +766,36 @@ describe("WP01 telemetry fidelity: unknown is not zero, empty is not missing", (
     ]);
   });
 });
+
+describe("one trace view", () => {
+  // The Graph shows a trace at the overview level only. Opening every folded
+  // group ("Expand all") must reveal exactly the spans the former "All spans"
+  // level showed, so dropping the level switch loses nothing.
+  it("Expand all at the overview level shows every span the All spans level showed", () => {
+    const root = span("root", "", "server.StreamWeave");
+    const chat = span("chat", root.id, "agent.chat_with_progress");
+    const spans = [
+      root, chat,
+      span("save1", chat.id, "session_store.save_message"),
+      span("save2", chat.id, "session_store.save_message"),
+      span("recall", chat.id, "graph_memory.recall"),
+      span("q1", "recall", "sqlite.graph_memory.search_entities"),
+      span("q2", "recall", "sqlite.graph_memory.list_entities"),
+      span("llm", chat.id, "llm.completion"),
+      span("tool", chat.id, "agent.tool_execution"),
+      span("task", "tool", "task_manager.close"),
+      span("bus", "tool", "bus.publish"),
+    ];
+    const t = trace(spans);
+    const everyGroup = new Set(spans.map((s) => `group:${s.id}`));
+    const allLevel = buildFlow(t, new Set(), "all");
+    const expanded = buildFlow(t, everyGroup, "overview");
+    const shown = (f: ReturnType<typeof buildFlow>) => spans.filter((s) => f.owner.get(s.id) === `span:${s.id}`).map((s) => s.id).sort();
+    expect(shown(allLevel)).toEqual(spans.map((s) => s.id).sort());
+    expect(shown(expanded)).toEqual(shown(allLevel));
+    // Folded, the internal steps sit in groups and no span is lost.
+    const folded = buildFlow(t, new Set(), "overview");
+    expect(folded.nodes.some((n) => n.kind === "group")).toBe(true);
+    expect(spans.every((s) => folded.owner.has(s.id))).toBe(true);
+  });
+});
