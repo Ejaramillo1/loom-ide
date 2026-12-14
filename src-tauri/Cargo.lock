@@ -1783,9 +1783,12 @@ dependencies = [
  "log",
  "serde",
  "serde_json",
+ "sha2",
  "tauri",
  "tauri-build",
  "tauri-plugin-log",
+ "uuid",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

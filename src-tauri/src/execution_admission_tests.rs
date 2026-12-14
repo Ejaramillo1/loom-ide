@@ -47,7 +47,7 @@ fn command_matrix_uses_only_the_disposable_peer() {
             let mut body = vec![0; length];
             reader.read_exact(&mut body).unwrap();
             requests.push((first, String::from_utf8(body).unwrap()));
-            let body = r#"{"text":"fixture reply","executionId":"fixture-run"}"#;
+            let body = r#"{"text":"fixture reply","executionId":"fixture-run","success":true,"accepted":true}"#;
             write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body).unwrap();
         }
         requests
@@ -71,17 +71,30 @@ fn command_matrix_uses_only_the_disposable_peer() {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
-    // Only the allowed chat, explicitly disabled create/update and pause/delete may send.
+    // The explicitly invoked legacy operations never try a project endpoint.
+    let paths: Vec<_> = requests
+        .iter()
+        .map(|(line, _)| line.split_whitespace().nth(1).unwrap())
+        .collect();
     assert_eq!(
-        requests.len(),
-        5,
+        paths,
+        [
+            "/v1/sessions",
+            "/v1/sessions/owned-session:resume",
+            "/v1/weave",
+            "/v1/workflows:execute",
+            "/v1/clarifications/owned-session/answer",
+            "/v1/human-requests/hold:respond",
+            "/v1/workflows/schedules",
+            "/v1/workflows/schedules/schedule",
+            "/v1/workflows/schedules/schedule:pause",
+            "/v1/workflows/schedules/schedule",
+        ],
         "unexpected network execution: {requests:?}"
     );
-    assert!(requests[0].0.starts_with("POST /v1/weave "));
-    let body: serde_json::Value = serde_json::from_str(&requests[0].1).unwrap();
-    assert_eq!(body["backendConfig"]["autonomy"], "assisted");
-    assert!(requests[1].1.contains("\"enabled\":false"));
-    assert!(requests[2].1.contains("\"enabled\":false"));
+    assert!(requests[6].1.contains("\"enabled\":false"));
+    assert!(requests[7].1.contains("\"enabled\":false"));
+    assert!(requests[5].1.contains("\"approved\""));
 }
 
 fn rejected<T>(result: Result<T, String>, needle: &str) {
@@ -96,8 +109,14 @@ fn command_matrix_child() {
     if std::env::var("LOOM_IDE_ADMISSION_TEST_CHILD").as_deref() != Ok("1") {
         return;
     }
-    let root =
-        std::env::temp_dir().join(format!("loom-ide-command-fixture-{}", std::process::id()));
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!(
+        "loom-ide-command-fixture-{}-{nonce}",
+        std::process::id()
+    ));
     std::fs::create_dir_all(&root).unwrap();
     let mut work = WorkStore::load(root.join("work.json")).unwrap();
     let mut intents = IntentStore::load(root.join("intents.json")).unwrap();
@@ -125,6 +144,7 @@ fn command_matrix_child() {
         workspace: Mutex::new(
             WorkspaceStore::load(root.join("workspace.json"), root.join("files")).unwrap(),
         ),
+        projects: Mutex::new(project::ProjectStore::load(root.join("projects.json")).unwrap()),
     });
     let state = app.state::<AppState>();
     let w = Some(item.id.clone());
@@ -361,9 +381,19 @@ fn command_matrix_child() {
             .unwrap()
             .set_autonomy(&item.id, "assisted")
             .unwrap();
-        let reply = ask_loom(
-            "query".into(),
+        create_session(None, None).await.unwrap();
+        loom_http::session_resume(
+            "owned-session".into(),
+            w.clone(),
+            i.clone(),
             None,
+            state.clone(),
+        )
+        .await
+        .unwrap();
+        ask_loom(
+            "query".into(),
+            Some("owned-session".into()),
             None,
             None,
             None,
@@ -375,7 +405,30 @@ fn command_matrix_child() {
         )
         .await
         .unwrap();
-        assert_eq!(reply.text, "fixture reply");
+        execute_workflow("workflow".into(), w.clone(), i.clone(), None, state.clone())
+            .await
+            .unwrap();
+        rejected(
+            loom_stream::answer_clarification(
+                "owned-session".into(),
+                "question".into(),
+                " ".into(),
+            ),
+            "Answer",
+        );
+        rejected(
+            loom_http::respond_human_request("hold".into(), " ".into(), None).await,
+            "Status",
+        );
+        loom_stream::answer_clarification(
+            "owned-session".into(),
+            "question".into(),
+            "answer".into(),
+        )
+        .unwrap();
+        loom_http::respond_human_request("hold".into(), "approved".into(), None)
+            .await
+            .unwrap();
         // A work record cannot outrun its intent ceiling, even if it is stale.
         state
             .intents

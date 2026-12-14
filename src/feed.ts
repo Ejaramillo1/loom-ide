@@ -1,32 +1,36 @@
-// Track B pilot — read-only feed view logic (Phase 3, local only).
+// Native Loom Feed — read-only view logic.
 //
 // Pure functions only: no Tauri invoke, no network, no token here.
-// The view calls `feed.read` through the Rust `feed_read_page` command
-// (see src-tauri/src/feed_reader.rs); this module owns cursor state,
-// deduplication by server event_id, stale-response rejection, and
+// The view reads `GET /v1/feed/{project}` through the Rust
+// `feed_read_page` command (src-tauri/src/feed_reader.rs), which owns the
+// credential. This module owns cursor state, deduplication by server
+// eventId, stale-response rejection, error-state mapping, and
 // decision-status rendering per the design revision
 // (docs/feed/workbench/workbench-feed-view-design-revision.md, §§2–3).
 // Feed content is untrusted data: it is rendered as inert text only.
 // No posting, no approval buttons, no execution from this view.
 
+/** Native `loom.v1.FeedEvent` (protojson camelCase; empty fields omitted). */
 export interface FeedEvent {
-  event_id: string;
-  project_seq: string;
-  author_principal_id?: string;
-  event_type: string;
-  occurred_at?: string;
-  recorded_at?: string;
+  eventId: string;
+  projectSeq: string;
+  eventType: string;
+  authorPrincipalId?: string;
+  principalKind?: string;
+  occurredAt?: string;
+  recordedAt?: string;
   mode?: string;
   payload?: Record<string, unknown>;
   [key: string]: unknown;
 }
 
+/** Native `loom.v1.ReadFeedResponse`; the Rust bridge fills omitted defaults. */
 export interface FeedPage {
-  project_id: string;
+  projectId: string;
   events: FeedEvent[];
-  next_cursor: string | null;
-  has_more: boolean;
-  snapshot_high_watermark?: string;
+  nextCursor: string | null;
+  hasMore: boolean;
+  snapshotHighWatermark?: string;
 }
 
 export type FeedStatus =
@@ -34,8 +38,42 @@ export type FeedStatus =
   | "caught-up"
   | "empty"
   | "offline"
-  | "revoked"
+  | "unsupported"
+  | "auth"
+  | "denied"
   | "error";
+
+export interface FeedErrorState {
+  status: FeedStatus;
+  text: string;
+  /** Drop retained events and cursor (access lost or wrong server). */
+  clear: boolean;
+  /** Cursor rejected: restart from the beginning. */
+  rebuild: boolean;
+}
+
+/** Map a `FEED_<KIND>: message` error from the Rust bridge to a view state. */
+export function classifyFeedError(raw: string): FeedErrorState {
+  const match = /^FEED_([A-Z_]+):\s*([\s\S]*)$/.exec(raw.trim());
+  const kind = match?.[1] ?? "";
+  const text = match?.[2] || raw;
+  switch (kind) {
+    case "CURSOR":
+      return { status: "loading", text, clear: true, rebuild: true };
+    case "AUTH_MISSING":
+    case "AUTH_INVALID":
+      return { status: "auth", text, clear: true, rebuild: false };
+    case "DENIED":
+      return { status: "denied", text, clear: true, rebuild: false };
+    case "UNSUPPORTED":
+    case "NOT_LOOPBACK":
+      return { status: "unsupported", text, clear: true, rebuild: false };
+    case "OFFLINE":
+      return { status: "offline", text, clear: false, rebuild: false };
+    default:
+      return { status: "error", text: `Feed unavailable: ${text}`, clear: false, rebuild: false };
+  }
+}
 
 export interface FeedState {
   project: string;
@@ -62,15 +100,16 @@ export function emptyFeedState(project: string): FeedState {
 }
 
 function seqOf(e: FeedEvent): number {
-  const n = Number.parseInt(e.project_seq, 10);
+  const n = Number.parseInt(e.projectSeq, 10);
   return Number.isFinite(n) ? n : 0;
 }
 
 /**
  * Apply one page to the state. Returns a new state object.
  * - A page for a different project is discarded (stale response).
- * - Events deduplicate by server event_id; order is project_seq ascending.
+ * - Events deduplicate by server eventId; order is projectSeq ascending.
  * - The saved cursor advances only after the page applied successfully.
+ *   An empty page still carries a cursor: refreshing with it finds new events.
  * - Status derives from coverage, never from a single page alone.
  */
 export function applyFeedPage(
@@ -78,33 +117,40 @@ export function applyFeedPage(
   page: FeedPage,
   requestedProject: string,
 ): FeedState {
-  if (page.project_id !== requestedProject || state.project !== requestedProject) {
+  if (page.projectId !== requestedProject || state.project !== requestedProject) {
     return state; // stale response for a previous project/identity: discard
   }
   const byId = new Map(state.byId);
-  for (const e of page.events) {
-    if (e.event_id && !byId.has(e.event_id)) byId.set(e.event_id, e);
+  for (const e of page.events ?? []) {
+    if (e.eventId && !byId.has(e.eventId)) byId.set(e.eventId, e);
   }
   const events = [...byId.values()].sort((a, b) => seqOf(a) - seqOf(b));
-  const watermark = page.snapshot_high_watermark
-    ? Number.parseInt(page.snapshot_high_watermark, 10)
+  const watermark = page.snapshotHighWatermark
+    ? Number.parseInt(page.snapshotHighWatermark, 10)
     : state.watermark;
-  const caughtUp = !page.has_more;
+  const hasMore = Boolean(page.hasMore);
   return {
     ...state,
     events,
     byId,
-    cursor: page.next_cursor,
-    hasMore: page.has_more,
+    cursor: page.nextCursor || state.cursor,
+    hasMore,
     watermark: Number.isFinite(watermark as number) ? (watermark as number) : state.watermark,
-    status: events.length === 0 ? "empty" : caughtUp ? "caught-up" : "loading",
+    status: events.length === 0 && !hasMore ? "empty" : hasMore ? "loading" : "caught-up",
     statusText:
-      events.length === 0
-        ? "No events in this project yet"
-        : caughtUp && watermark != null
-          ? `Caught up through sequence ${watermark}`
-          : `Loading history · through ${events.length} events`,
+      events.length === 0 && !hasMore
+        ? "No events in this project yet. Refresh to check for new ones."
+        : hasMore
+          ? `Loading history · ${events.length} events so far`
+          : watermark != null && Number.isFinite(watermark)
+            ? `Caught up through sequence ${watermark} · ${events.length} events`
+            : `Caught up · ${events.length} events`,
   };
+}
+
+/** Access lost or wrong server: drop all retained events and cursors. */
+export function clearFeedState(state: FeedState, status: FeedStatus, statusText: string): FeedState {
+  return { ...emptyFeedState(state.project), hasMore: false, status, statusText };
 }
 
 /** Switching project or identity clears all retained state and cursors. */
@@ -157,5 +203,5 @@ export function feedEventSummary(e: FeedEvent): string {
   if (typeof statement === "string" && statement.length > 0) return statement;
   const summary = (e as Record<string, unknown>)["summary"];
   if (typeof summary === "string" && summary.length > 0) return summary;
-  return `${e.event_type} · seq ${e.project_seq}`;
+  return `${e.eventType} · seq ${e.projectSeq}`;
 }
