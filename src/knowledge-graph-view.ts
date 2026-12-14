@@ -10,7 +10,7 @@ import { svgNode } from "./knowledge";
 import { buildGraphModel, COL_GAP, filterModel, layoutModel, lineageStates, neighbourhood, NODE_H, NODE_W, PAD, ROW_GAP, scopeKey, type GraphKind, type GraphModel, type GraphNode, type GraphScope, type LineageState, type Placed } from "./knowledge-graph-model";
 import { exactIndexedTrace, experimentReference, formatRecordedDuration, formatTraceNodeDuration, formatTraceStart, formatTraceSumDuration, liveTraceRootOnly, liveTraceSessionId, lookupIndexedTrace, normalizeTraceSource, recordedTraceDurationUs, recordedTraceScope, TRACE_SOURCE_KEY } from "./trace-browser";
 import { conversationTurns, historyExtras, toolCallFacts, toolResultView, turnCostLabel } from "./session-conversation";
-import { buildFlow, discloseFlow, disconnectedRootIds, FLOW_COL, FLOW_LEVEL_LABEL, FLOW_ROW, FLOW_TYPE_LABEL, flowRelated, flowRootSpan, hiddenBy, recordedParent, revealFlowPath, spanCategorySource, type Flow, type FlowDisclosure, type FlowEdge, type FlowEnding, type FlowLevel, type FlowNode, type FlowType } from "./trace-flow";
+import { buildFlow, discloseFlow, disconnectedRootIds, FLOW_COL, FLOW_LEVEL_LABEL, FLOW_ROW, FLOW_TYPE_LABEL, flowIntegrity, flowRelated, flowRootSpan, hiddenBy, recordedParent, revealFlowPath, spanCategorySource, type Flow, type FlowDisclosure, type FlowEdge, type FlowEnding, type FlowLevel, type FlowNode, type FlowType } from "./trace-flow";
 import { semanticInspector } from "./span-inspector-view";
 import { queuePersistenceRelations, semanticLabel, toolRelations, type Relation } from "./span-semantics";
 import { DRAG_THRESHOLD, centreOn, clampPan, fitView, panBy, viewBoxOf, zoomAt, type PanZoom } from "./viewbox";
@@ -950,8 +950,15 @@ export function createKnowledgeGraph(deps: KnowledgeGraphDeps) {
             const lift = Math.max(70, Math.abs(q.x - p.x) / 3);
             d = `M${p.x} ${p.y} C${p.x} ${Math.min(p.y, q.y) - lift} ${q.x} ${Math.min(p.y, q.y) - lift} ${q.x} ${q.y}`;
           } else if (p.y !== q.y) {
-            const tx = p.x + 44, r = 14, dir = q.y > p.y ? 1 : -1;
-            d = `M${p.x} ${p.y} H${tx - r} Q${tx} ${p.y} ${tx} ${p.y + dir * r} V${q.y - dir * r} Q${tx} ${q.y} ${tx + r} ${q.y} H${q.x}`;
+            // Recorded ancestry is a direct, continuous relationship, not
+            // the shared vertical "metro" elbow that looks like a cut wire.
+            if (e.rel === "contains") {
+              const bend = Math.max(36, Math.min(130, Math.abs(q.x - p.x) / 2));
+              d = `M${p.x} ${p.y} C${p.x + bend} ${p.y} ${q.x - bend} ${q.y} ${q.x} ${q.y}`;
+            } else {
+              const tx = p.x + 44, r = 14, dir = q.y > p.y ? 1 : -1;
+              d = `M${p.x} ${p.y} H${tx - r} Q${tx} ${p.y} ${tx} ${p.y + dir * r} V${q.y - dir * r} Q${tx} ${q.y} ${tx + r} ${q.y} H${q.x}`;
+            }
           }
           const index = activeEdges.get(edgeKey(e));
           const path = svgNode("path", {
@@ -1503,6 +1510,13 @@ export function createKnowledgeGraph(deps: KnowledgeGraphDeps) {
       if (root) fact("Started", formatTraceStart(root.start_time_us));
       fact("Span time sum", formatTraceSumDuration(recordedTraceDurationUs(data)));
       fact("Spans", (flow?.spans ?? 0).toLocaleString());
+      if (flow) {
+        const integrity = flowIntegrity(data, flow);
+        if (integrity.missingParents.length) fact("Missing recorded parents",
+          `${integrity.missingParents.length} spans refer to parent IDs absent from this loaded trace; no links invented`);
+        if (integrity.invalidAncestry.length) fact("Invalid recorded ancestry",
+          `${integrity.invalidAncestry.length} self/cyclic or cycle-dependent parent links not drawn`);
+      }
       if (liveTraceRootOnly(data, source)) {
         fact("Trace completeness", "Incomplete — only the root span was returned; no child spans were recorded for this execution.");
       }
