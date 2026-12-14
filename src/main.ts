@@ -5524,14 +5524,21 @@ async function mountTraceExplorer(body: HTMLElement, traceId: string, source: st
 
   const spans = [...(trace.spans ?? [])];
   if (trace.root_span && !spans.some((s) => s.id === trace.root_span!.id)) spans.unshift(trace.root_span);
-  let collapsed = new Set<string>();
+  // Show roots and their immediate children on entry. Deeper branches are
+  // disclosed explicitly, rather than opening an unreadable full tree.
+  let collapsed = new Set(projectSpans(trace).nodes.filter((n) => n.parent && n.descendants > 0).map((n) => n.id));
   let selected: string | null = null;
   let focus: string | null = null;
   let tab: SpanTab = "Summary";
   let refit = true;
   const SPAN_TABS: readonly SpanTab[] = ["Summary", "Attributes", "Timing", "Raw"];
   const graph = createExecutionGraph(host, {
-    onSelect(id) { selected = id; tab = "Summary"; draw(); },
+    onSelect(id) {
+      selected = id; tab = "Summary";
+      // A selected folded node reveals its immediate children in one step.
+      collapsed.delete(id);
+      draw();
+    },
     onToggle(id) { collapsed.has(id) ? collapsed.delete(id) : collapsed.add(id); draw(); },
     onToggleAll(collapse) {
       collapsed = collapse ? new Set(projectSpans(trace).nodes.filter((n) => n.descendants > 0).map((n) => n.id)) : new Set();
@@ -5544,7 +5551,7 @@ async function mountTraceExplorer(body: HTMLElement, traceId: string, source: st
     if (focus && !model.nodes.some((n) => n.id === focus)) focus = null;
     graph.update(focusGraph(model, focus), selected, {
       refit,
-      ...(model.duplicates.length ? { note: `${model.duplicates.length} duplicate span record${model.duplicates.length === 1 ? "" : "s"} ignored (first occurrence shown)` } : {}),
+      ...(model.duplicates.length ? { note: `${model.duplicates.length} duplicate span ID${model.duplicates.length === 1 ? "" : "s"} (first occurrence shown): ${model.duplicates.slice(0, 3).join(", ")}${model.duplicates.length > 3 ? "…" : ""}` } : {}),
     });
     refit = false;
     const span = spans.find((s) => s.id === selected);
