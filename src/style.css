@@ -4594,12 +4594,7 @@ body.spatial-context .scene[data-mode="spatial"] #right-col .attention-panel {
 }
 .exec-pre:empty { display: none; }
 
-/* ---------- Executions view ---------- */
-.view-executions {
-  align-items: stretch; width: 100%; max-width: 1400px; margin: 0 auto; background: var(--reading);
-  border: 1px solid var(--line); border-radius: var(--radius-panel); box-shadow: var(--shadow-panel); overflow: auto;
-}
-.view-executions .knowledge-tools input { width: 14ch; }
+/* ---------- Graph durable trajectory detail (optional authenticated source) ---------- */
 .trajectory-layout { display: grid; grid-template-columns: 220px minmax(0, 1fr) minmax(260px, 340px); gap: 16px; padding: 4px 22px 22px; align-items: start; }
 .trajectory-layout h3 { font-size: 12px; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); margin: 10px 0 6px; }
 .trajectory-list { display: flex; flex-direction: column; gap: 4px; }
