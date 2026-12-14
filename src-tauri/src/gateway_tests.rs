@@ -528,3 +528,388 @@ fn audited_trace_events_survive_ipc_payload() {
         std::fs::write(out, serde_json::to_string(&ipc).unwrap()).unwrap();
     }
 }
+
+// ---- LOOM_SERVER_TOKEN bearer auth (PR #7, ported) ----------------------
+//
+// The validation, wire and stream checks below all mutate the
+// process-global LOOM_SERVER_TOKEN, so they run serialized inside ONE child
+// process (the child-process scoping pattern execution_admission_tests.rs
+// already uses for LOOM_ADDR): the parent test spawns the test binary with
+// the token and LOOM_ADDR scoped to the child via .env(), and the child
+// runs the three checks in order. Nothing in the parent test process
+// touches the environment, so parallel test threads cannot race it. The
+// parent also serves the stub peer: a thread accepts the child's single
+// request and answers 200, so the parent's assertion on the raw request
+// line is what proves the bearer reached the wire.
+
+#[test]
+fn main_connection_sends_bearer_header_when_token_is_set() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    // Answer the child's one request while the parent waits on the child.
+    let peer = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut buf = [0u8; 4096];
+        let n = std::io::Read::read(&mut stream, &mut buf).unwrap();
+        let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+        let body = r#"{"sessions":[]}"#;
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        std::io::Write::write_all(&mut stream, resp.as_bytes()).unwrap();
+        req
+    });
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "gateway_tests::loom_server_token_child",
+            "--nocapture",
+        ])
+        .env("LOOM_IDE_TOKEN_TEST_CHILD", "1")
+        .env("LOOM_ADDR", format!("127.0.0.1:{port}"))
+        .env("LOOM_SERVER_TOKEN", "stub-token")
+        .output()
+        .unwrap();
+    let req = peer.join().unwrap();
+    assert!(
+        output.status.success(),
+        "token child failed:\n{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(req.starts_with("GET /v1/sessions "), "{req}");
+    assert!(
+        req.contains("Authorization: Bearer stub-token\r\n"),
+        "{req}"
+    );
+}
+
+#[test]
+fn loom_server_token_child() {
+    if std::env::var("LOOM_IDE_TOKEN_TEST_CHILD").as_deref() != Ok("1") {
+        return;
+    }
+    // 1. Validation: unset is None, surrounding whitespace is trimmed,
+    // and a CR/LF in the token is a hard error, never a skipped header.
+    unsafe { std::env::remove_var("LOOM_SERVER_TOKEN") };
+    assert_eq!(loom_server_token().unwrap(), None);
+
+    unsafe { std::env::set_var("LOOM_SERVER_TOKEN", "  bearer-123  ") };
+    assert_eq!(loom_server_token().unwrap().as_deref(), Some("bearer-123"));
+
+    unsafe { std::env::set_var("LOOM_SERVER_TOKEN", "bad\ntoken") };
+    assert!(loom_server_token().is_err());
+
+    // 2. Wire: the main connection sends the bearer on the wire.
+    unsafe { std::env::set_var("LOOM_SERVER_TOKEN", "stub-token") };
+    let (status, payload) = loom_http_raw(
+        "GET",
+        "/v1/sessions",
+        None,
+        std::time::Duration::from_secs(5),
+        &[],
+    )
+    .unwrap();
+    assert_eq!(status, 200);
+    assert_eq!(String::from_utf8_lossy(&payload), r#"{"sessions":[]}"#);
+
+    // 3. Stream: the SSE request builder carries the same bearer, and
+    // sends no Authorization header at all once the token is unset.
+    let addr: std::net::SocketAddr = "127.0.0.1:5006".parse().unwrap();
+    let req = crate::loom_stream::stream_request(
+        "POST",
+        "/v1/weave:stream",
+        &addr,
+        "X-Loom-Slot-Origin: interactive\r\n",
+        r#"{"sessionId":"s"}"#,
+    )
+    .unwrap();
+    assert!(
+        req.starts_with("POST /v1/weave:stream HTTP/1.1\r\n"),
+        "{req}"
+    );
+    assert!(
+        req.contains("Authorization: Bearer stub-token\r\n"),
+        "{req}"
+    );
+    assert!(req.contains("X-Loom-Slot-Origin: interactive\r\n"), "{req}");
+    unsafe { std::env::remove_var("LOOM_SERVER_TOKEN") };
+    let req = crate::loom_stream::stream_request(
+        "POST",
+        "/v1/weave:stream",
+        &addr,
+        "",
+        r#"{"sessionId":"s"}"#,
+    )
+    .unwrap();
+    assert!(!req.contains("Authorization"), "{req}");
+}
+
+// ---- Credential confinement: negative + redirect wire tests -------------
+//
+// Same serialized child-process pattern as the bearer test above: the
+// child mutates LOOM_SERVER_TOKEN, the parent serves the stub peer(s) and
+// asserts on the raw bytes. Two new children:
+// * `loom_server_token_negative_child` — token unset: the unary request
+//   carries no Authorization header, the SSE builder emits none, and a
+//   set-but-invalid token is a hard error on both paths (never a silently
+//   omitted header).
+// * `loom_server_token_redirect_child` — token set: a 301 with a Location
+//   to another host is returned as-is, never followed.
+
+/// Accept up to `want` requests on a non-blocking listener, answering each
+/// with `respond`, and return the raw requests seen. Bounded by `deadline` so
+/// a child that never connects cannot hang the parent test forever.
+fn accept_requests(
+    listener: std::net::TcpListener,
+    want: usize,
+    respond: &str,
+    deadline: std::time::Duration,
+) -> Vec<String> {
+    listener.set_nonblocking(true).unwrap();
+    let respond = respond.to_string();
+    let start = std::time::Instant::now();
+    let mut out = Vec::new();
+    while out.len() < want && start.elapsed() < deadline {
+        match listener.accept() {
+            Ok((mut stream, _)) => {
+                let mut req = Vec::new();
+                let mut buf = [0u8; 4096];
+                stream
+                    .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+                    .ok();
+                loop {
+                    match std::io::Read::read(&mut stream, &mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            req.extend_from_slice(&buf[..n]);
+                            if req.windows(4).any(|w| w == b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+                let _ = std::io::Write::write_all(&mut stream, respond.as_bytes());
+                out.push(String::from_utf8_lossy(&req).into_owned());
+            }
+            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(_) => break,
+        }
+    }
+    out
+}
+
+fn spawn_token_child(
+    test: &str,
+    mode: &str,
+    loom_addr: &str,
+    token: Option<&str>,
+) -> std::process::Output {
+    let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+    cmd.args(["--exact", test, "--nocapture"])
+        .env("LOOM_IDE_TOKEN_TEST_CHILD", mode)
+        .env("LOOM_ADDR", loom_addr)
+        .env_remove("LOOM_SERVER_TOKEN");
+    if let Some(token) = token {
+        cmd.env("LOOM_SERVER_TOKEN", token);
+    }
+    cmd.output().unwrap()
+}
+
+fn assert_child_ok(output: &std::process::Output, what: &str) {
+    assert!(
+        output.status.success(),
+        "{what} child failed:\n{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn unary_and_stream_send_no_authorization_when_token_unset() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let body = r#"{"sessions":[]}"#;
+    let response = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let peer = std::thread::spawn(move || {
+        accept_requests(listener, 1, &response, std::time::Duration::from_secs(10))
+    });
+    let output = spawn_token_child(
+        "gateway_tests::loom_server_token_negative_child",
+        "negative",
+        &format!("127.0.0.1:{port}"),
+        None,
+    );
+    let reqs = peer.join().unwrap();
+    assert_child_ok(&output, "negative-token");
+    assert_eq!(reqs.len(), 1, "child never made its unary request");
+    assert!(
+        !reqs[0].to_ascii_lowercase().contains("authorization"),
+        "unset token still sent an Authorization header: {}",
+        reqs[0]
+    );
+}
+
+#[test]
+fn loom_server_token_negative_child() {
+    if std::env::var("LOOM_IDE_TOKEN_TEST_CHILD").as_deref() != Ok("negative") {
+        return;
+    }
+    // 1. Unary, token unset: a plain 200 comes back and (asserted by the
+    // parent on the raw bytes) carries no Authorization header.
+    unsafe { std::env::remove_var("LOOM_SERVER_TOKEN") };
+    assert_eq!(loom_server_token().unwrap(), None);
+    let (status, payload) = loom_http_raw(
+        "GET",
+        "/v1/sessions",
+        None,
+        std::time::Duration::from_secs(5),
+        &[],
+    )
+    .unwrap();
+    assert_eq!(status, 200);
+    assert_eq!(String::from_utf8_lossy(&payload), r#"{"sessions":[]}"#);
+
+    // 2. SSE, token unset: the builder succeeds and emits no header.
+    let addr: std::net::SocketAddr = "127.0.0.1:5006".parse().unwrap();
+    let req = crate::loom_stream::stream_request(
+        "POST",
+        "/v1/weave:stream",
+        &addr,
+        "X-Loom-Slot-Origin: interactive\r\n",
+        r#"{"sessionId":"s"}"#,
+    )
+    .unwrap();
+    assert!(!req.contains("Authorization"), "{req}");
+
+    // 3. SSE + unary, token invalid: a hard error on both paths, never a
+    // silently omitted header.
+    unsafe { std::env::set_var("LOOM_SERVER_TOKEN", "bad\ntoken") };
+    let err = loom_server_token().unwrap_err();
+    assert!(err.contains("LOOM_SERVER_TOKEN"), "{err}");
+    assert!(
+        loom_http_raw(
+            "GET",
+            "/v1/sessions",
+            None,
+            std::time::Duration::from_secs(5),
+            &[],
+        )
+        .is_err()
+    );
+    assert!(
+        crate::loom_stream::stream_request(
+            "POST",
+            "/v1/weave:stream",
+            &addr,
+            "",
+            r#"{"sessionId":"s"}"#,
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn redirect_response_is_not_followed_and_token_never_leaves_origin() {
+    // The redirect target: a listener that only counts connections. It runs
+    // until the parent tells it to stop (after the child exits plus a grace
+    // period for any delayed follow-up), so a follow would be observed.
+    let target_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let target_port = target_listener.local_addr().unwrap().port();
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let target_stop = stop.clone();
+    let watcher = std::thread::spawn(move || {
+        target_listener.set_nonblocking(true).unwrap();
+        let mut seen = 0usize;
+        let start = std::time::Instant::now();
+        while !target_stop.load(std::sync::atomic::Ordering::SeqCst)
+            && start.elapsed() < std::time::Duration::from_secs(15)
+        {
+            match target_listener.accept() {
+                Ok((mut stream, _)) => {
+                    seen += 1;
+                    let mut buf = [0u8; 4096];
+                    let _ = std::io::Read::read(&mut stream, &mut buf);
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+        seen
+    });
+
+    // The origin: answers every request (the child makes two: raw + JSON)
+    // with a 301 whose Location points at the target host.
+    let origin_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let origin_port = origin_listener.local_addr().unwrap().port();
+    let redirect = format!(
+        "HTTP/1.1 301 Moved Permanently\r\nLocation: http://127.0.0.1:{target_port}/v1/evil\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+    );
+    let peer = std::thread::spawn(move || {
+        accept_requests(
+            origin_listener,
+            2,
+            &redirect,
+            std::time::Duration::from_secs(10),
+        )
+    });
+
+    let output = spawn_token_child(
+        "gateway_tests::loom_server_token_redirect_child",
+        "redirect",
+        &format!("127.0.0.1:{origin_port}"),
+        Some("stub-token"),
+    );
+    // Grace period: a redirect follow is synchronous, but give any stray
+    // retry a second to show itself at the target before stopping the watch.
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    let target_seen = watcher.join().unwrap();
+    let reqs = peer.join().unwrap();
+    assert_child_ok(&output, "redirect");
+    assert_eq!(
+        reqs.len(),
+        2,
+        "child did not make both origin requests: {reqs:?}"
+    );
+    for req in &reqs {
+        assert!(
+            req.contains("Authorization: Bearer stub-token\r\n"),
+            "origin request lost the token (test setup broken): {req}"
+        );
+    }
+    assert_eq!(
+        target_seen, 0,
+        "transport followed the redirect: {target_seen} connection(s) reached the Location host"
+    );
+}
+
+#[test]
+fn loom_server_token_redirect_child() {
+    if std::env::var("LOOM_IDE_TOKEN_TEST_CHILD").as_deref() != Ok("redirect") {
+        return;
+    }
+    unsafe { std::env::set_var("LOOM_SERVER_TOKEN", "stub-token") };
+    // Raw layer: the 301 is returned as-is, with no follow-up request.
+    let (status, _) = loom_http_raw(
+        "GET",
+        "/v1/sessions",
+        None,
+        std::time::Duration::from_secs(5),
+        &[],
+    )
+    .unwrap();
+    assert_eq!(status, 301);
+    // JSON layer: the same 301 surfaces as an error, not a retry elsewhere.
+    let err = loom_request("GET", "/v1/sessions", None).unwrap_err();
+    assert!(err.contains("301"), "{err}");
+}

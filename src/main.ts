@@ -27,6 +27,10 @@ import {
   getExperiments,
   getIntents,
   getLoomStatus,
+  getLoomBackendStatus,
+  restartLoomBackend,
+  connectWorkspace,
+  setWorkspaceLocalStorage,
   getServerConfig,
   getSession,
   getSessionHistory,
@@ -162,21 +166,57 @@ import { activeIntentHeading, intentRelation, type IntentRelation } from "./inte
 import { layoutOrbit } from "./orbit-layout";
 import { inspectorEmptyText, showModelCatalog } from "./inspector-state";
 import { listen } from "@tauri-apps/api/event";
+import { collectLocalStorage, hydrate, installMirror } from "./workspace-sync";
+import { BACKEND_STATUS_EVENT, backendOfflinePill, backendOwnerNote, backendWantsRetry, type LoomBackendStatus } from "./backend-status";
 import { applyCodeTheme, createCodeEditor, languageForPath, setCodeLanguage, type CodeEditor } from "./monaco";
 import type { Trace } from "./api";
-import { classifySpanError, focusGraph, inspectSpan, projectSpans, type SpanTab } from "./execution-graph";
+import { classifySpanError, focusGraph, initialSpanCollapse, inspectSpan, projectSpans, type SpanTab } from "./execution-graph";
 import { createExecutionGraph, renderInspectorTabs } from "./execution-graph-view";
 import { installTrajectoryView } from "./trajectory-view";
-import { installTraceBrowser } from "./trace-browser";
+import { installTraceBrowser, liveTraceRootOnly } from "./trace-browser";
+import { recordedUserRequest } from "./recorded-prompt";
 import { createKnowledgeGraph } from "./knowledge-graph-view";
 import { sessionCostTotal, sessionLabel } from "./session-conversation";
-import { installLocalProjects } from "./local-projects";
+import { activeLocalProjectName, installLocalProjects } from "./local-projects";
 import type { ImportedTrace } from "./api";
-import { getHawkRecordedSession, importedTraceOverview, importedTraceProject, listHawkRecordedSessions, listImportedTraces, lookupSessionLineage, persistImportedTraceArchive } from "./api";
+import { getHawkRecordedSession, importedTraceOverview, importedTraceProject, listHawkRecordedSessions, listImportedTraces, lookupSessionLineage } from "./api";
 
 let traceDialogGeneration = 0;
 let trajectoryView: ReturnType<typeof installTrajectoryView> | undefined;
 let traceBrowser: ReturnType<typeof installTraceBrowser> | undefined;
+/**
+ * Graph is the only recorded-execution destination. Discovery is a temporary
+ * browser drawer; authenticated durable history is an alternate evidence layer.
+ * No extra workspace mode or new backend is introduced.
+ */
+function closeGraphCompanion() {
+  const browser = document.getElementById("graph-browser");
+  const history = document.getElementById("graph-history");
+  const graph = document.getElementById("knowledge-content");
+  if (browser) browser.hidden = true;
+  if (history) history.hidden = true;
+  if (graph) graph.hidden = false;
+  trajectoryView?.stop();
+}
+function openGraphCompanion(which: "browse" | "history") {
+  if (mode !== "knowledge") setMode("knowledge");
+  knowledge?.showGraph();
+  closeGraphCompanion();
+  const browser = document.getElementById("graph-browser");
+  const history = document.getElementById("graph-history");
+  const graph = document.getElementById("knowledge-content");
+  if (browser) browser.hidden = which !== "browse";
+  if (history) history.hidden = which !== "history";
+  if (graph) graph.hidden = which === "history";
+  if (which === "browse") {
+    traceBrowser?.start();
+    document.getElementById("graph-trace-id")?.focus();
+  } else {
+    const project = (document.getElementById("trajectory-project") as HTMLInputElement | null)?.value.trim() || "loom";
+    void trajectoryView?.start(project);
+    document.getElementById("graph-history-close")?.focus();
+  }
+}
 /** Knowledge → Graph: notes plus recorded agents, sessions and imported traces. */
 const knowledgeGraph = createKnowledgeGraph({
   loadSessions: () => listSessions(),
@@ -184,13 +224,14 @@ const knowledgeGraph = createKnowledgeGraph({
   loadProject: (scope, offset) => importedTraceProject(scope, offset),
   listTraces: (query) => listImportedTraces(query),
   getTrace: (traceId, source) => getTrace(traceId, source || undefined),
-  persistArchive: (sourceDir) => persistImportedTraceArchive(sourceDir),
   loadHistory: (sessionId) => getSessionHistory(sessionId),
   loadHawkSessions: () => listHawkRecordedSessions(),
   loadHawkSession: (sessionId) => getHawkRecordedSession(sessionId),
   lookupLineage: (sessionIds) => lookupSessionLineage(sessionIds),
   openNote: (id) => { void knowledge?.openNote(id); },
   showTraceInspector: () => { if (mode === "knowledge") openRight("trace"); },
+  browseTraces: () => openGraphCompanion("browse"),
+  browseDurableHistory: () => openGraphCompanion("history"),
   setTraceInspector: (panel) => {
     const target = document.getElementById("inspector-trace");
     if (!target) return;
@@ -208,7 +249,7 @@ const knowledgeGraph = createKnowledgeGraph({
 // State
 // ---------------------------------------------------------------------------
 
-type Mode = "code" | "experiment" | "work" | "agents" | "artifacts" | "spatial" | "knowledge" | "feed" | "executions";
+type Mode = "code" | "experiment" | "work" | "agents" | "artifacts" | "spatial" | "knowledge" | "feed";
 
 type NoteKind = "design" | "scratch";
 type RightTab = "context" | "conversation" | "trace";
@@ -276,6 +317,11 @@ let currentNote: NoteKind | null = null;
 let artifactTab: "artifacts" | "documents" = "artifacts";
 let loomReachable = false;
 let loomVerified = false;
+/** True when the last status probe or refused request showed the server is
+    up but rejected the credential (HTTP 401): auth, not downtime. Set only
+    from a probe/refusal detail that names the auth failure; cleared by any
+    reachable probe or any plain connection failure. */
+let loomAuthRefused = false;
 /** True between a dropped connection and the next successful probe — the
     visible "reconnecting" state (Phase 3 acceptance: killing the server
     mid-session must never show a frozen UI or a stale "connected"). */
@@ -283,6 +329,32 @@ let loomReconnecting = false;
 /** False until the first status probe resolves; the UI shows a neutral
     "Checking Loom…" state instead of flashing "offline" meanwhile. */
 let loomStatusKnown = false;
+// The supervised local backend (backend.rs): starting / ready / degraded /
+// stopped. Refines the pill's offline copy; null outside Tauri.
+let backendStatus: LoomBackendStatus | null = null;
+// Desktop's data (work, intents, experiments, projects, durable
+// localStorage) lives in the backend's loom.db; init connects first.
+let workspaceConnected = false;
+let workspaceError = "";
+let workspaceNotesError = "";
+
+/** Import the legacy local data once and load it from loom.db, before
+    anything reads it. localStorage stays as a cache the backend mirrors. */
+async function connectWorkspaceAtStartup(): Promise<void> {
+  const text = document.getElementById("loom-status-text");
+  if (text) text.textContent = "Loading your work from Loom…";
+  try {
+    const report = await connectWorkspace(collectLocalStorage(localStorage));
+    hydrate(localStorage, report.local_storage);
+    installMirror(localStorage, (key, value) => setWorkspaceLocalStorage(key, value));
+    workspaceConnected = true;
+    workspaceError = "";
+    if (report.notes_error) workspaceNotesError = report.notes_error;
+  } catch (err) {
+    workspaceError = err instanceof Error ? err.message : String(err);
+    console.error("Could not load your work from Loom:", workspaceError);
+  }
+}
 let attentionItems: AttentionItem[] = [];
 let sessions: Session[] = [];
 let selectedSessionId: string | null = null;
@@ -536,11 +608,29 @@ function isLoomConnectionError(err: unknown): boolean {
   return /Loom is unavailable|Failed to fetch|NetworkError|ECONNREFUSED/i.test(msg);
 }
 
-function setLoomReachable(reachable: boolean) {
+/** A 401/403, or the server's own auth-required wording, in an error
+    string. The stream reader drops the HTTP status when the server sends
+    a JSON `message` (e.g. "verified authentication required"), so the
+    wording has to match too — see the loom_stream follow-up. */
+function isLoomAuthError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  return /HTTP 40[13]|authentication required|unauthenticated|unauthorized/i.test(msg);
+}
+
+/** First clause for "Loom is down" copy: an auth refusal is not downtime,
+    so the empty states name it instead of saying the server is offline. */
+function loomDownClause(): string {
+  return loomAuthRefused ? "Loom is not authorized" : "The Loom server is offline";
+}
+
+function setLoomReachable(reachable: boolean, detail?: string) {
   const changed = loomStatusKnown && loomReachable !== reachable;
   const firstProbe = !loomStatusKnown;
   loomReachable = reachable;
   loomStatusKnown = true;
+  // Only a detail that names the auth failure sets the flag: a bare
+  // setLoomReachable(false) is a connection failure, not a refusal.
+  loomAuthRefused = !reachable && detail !== undefined && isLoomAuthError(detail);
   if (reachable) {
     loomReconnecting = false;
   } else if (loomStatusKnown && !reachable) {
@@ -2023,7 +2113,7 @@ function buildWorkflowsSection(): HTMLElement {
     return section;
   }
   if (!loomReachable) {
-    section.append(emptyP("The Loom server is offline. Workflows are not available."));
+    section.append(emptyP(`${loomDownClause()}. Workflows are not available.`));
     return section;
   }
   if (workflows.length === 0) {
@@ -2312,6 +2402,11 @@ function finishWorkflowRun(
       renderWorkDetail();
       setSphereState("error");
       if (isLoomConnectionError(new Error(error))) setLoomReachable(false);
+      // Inline auth test (not isLoomAuthError): finishWorkflowRun is
+      // sliced out and run standalone in stream-consumers.test.ts, where
+      // only isLoomConnectionError is whitelisted — keep the literal in
+      // sync with isLoomAuthError above.
+      if (/HTTP 40[13]|authentication required|unauthenticated|unauthorized/i.test(error)) setLoomReachable(false, error);
     }
   })();
 }
@@ -2402,10 +2497,15 @@ async function runWorkflowUnary(name: string, token: number, owner: ExecutionOwn
     await refreshExecutionsList();
     runningWorkflow = null;
     cancelWorkflow = false;
-    workflowError = `Workflow “${name}” failed: ${err instanceof Error ? err.message : String(err)}`;
+    const errMsg = err instanceof Error ? err.message : String(err);
+    workflowError = `Workflow “${name}” failed: ${errMsg}`;
     renderWorkDetail();
     setSphereState("error");
     if (isLoomConnectionError(err)) setLoomReachable(false);
+    // Inline auth test (not isLoomAuthError): runWorkflowUnary is sliced
+    // out and run standalone in execution-ownership.test.ts — keep the
+    // literal in sync with isLoomAuthError above.
+    if (/HTTP 40[13]|authentication required|unauthenticated|unauthorized/i.test(errMsg)) setLoomReachable(false, errMsg);
   }
 }
 
@@ -3204,7 +3304,7 @@ function buildArtifactsSection(item: WorkItem): HTMLElement {  const section = d
     return section;
   }
   if (!loomReachable) {
-    section.append(emptyP("The Loom server is offline. Artifacts are not available."));
+    section.append(emptyP(`${loomDownClause()}. Artifacts are not available.`));
     return section;
   }
 
@@ -3544,7 +3644,7 @@ async function openToolPermissionDialog() {
       select.append(option);
     }
     if (tools.some((t) => t.name === previous)) select.value = previous;
-    note.textContent = tools.length ? "" : loomReachable ? "Loom listed no tools." : "The Loom server is offline — tools can't be listed.";
+    note.textContent = tools.length ? "" : loomReachable ? "Loom listed no tools." : `${loomDownClause()} — tools can't be listed.`;
   };
   fill();
   dialog.showModal();
@@ -4456,7 +4556,7 @@ function renderAgents() {
       ? "Checking the Loom server…"
       : loomReachable
         ? "No agents registered yet. Send a message and the answering agent appears here."
-        : "The Loom server is offline. No agents are visible.";
+        : `${loomDownClause()}. No agents are visible.`;
     empty.append(text);
     list.append(empty);
     return;
@@ -5446,8 +5546,15 @@ async function mountTraceExplorer(body: HTMLElement, traceId: string, source: st
     ["Session", trace.session_id || "(none)"],
     ["Span time sum", typeof trace.total_duration_ms === "number" ? `${trace.total_duration_ms} ms` : "not recorded"],
     ["Spans", String(trace.spans?.length ?? 0)],
-    ["Read from", source ? `${source} (trace source)` : "Connected Loom"],
+    ["Read from", trace.read_from || (source ? `${source} (trace source)` : "Connected Loom")],
   ];
+  // A live trace that arrived with only its root span is an incomplete
+  // record, not a complete execution: name it here so it is never read as
+  // a full execution. A stored live capture keeps showing it until a
+  // re-capture stores more spans.
+  if (liveTraceRootOnly(trace, source)) {
+    rows.push(["Trace completeness", "Incomplete — only the root span was returned; no child spans were recorded for this execution."]);
+  }
   for (const [label, value] of rows) {
     const dt = document.createElement("dt");
     dt.textContent = label;
@@ -5483,14 +5590,21 @@ async function mountTraceExplorer(body: HTMLElement, traceId: string, source: st
 
   const spans = [...(trace.spans ?? [])];
   if (trace.root_span && !spans.some((s) => s.id === trace.root_span!.id)) spans.unshift(trace.root_span);
-  let collapsed = new Set<string>();
+  // Show roots and their immediate children on entry. Deeper branches are
+  // disclosed explicitly, rather than opening an unreadable full tree.
+  let collapsed = initialSpanCollapse(trace);
   let selected: string | null = null;
   let focus: string | null = null;
   let tab: SpanTab = "Summary";
   let refit = true;
   const SPAN_TABS: readonly SpanTab[] = ["Summary", "Attributes", "Timing", "Raw"];
   const graph = createExecutionGraph(host, {
-    onSelect(id) { selected = id; tab = "Summary"; draw(); },
+    onSelect(id) {
+      selected = id; tab = "Summary";
+      // A selected folded node reveals its immediate children in one step.
+      collapsed.delete(id);
+      draw();
+    },
     onToggle(id) { collapsed.has(id) ? collapsed.delete(id) : collapsed.add(id); draw(); },
     onToggleAll(collapse) {
       collapsed = collapse ? new Set(projectSpans(trace).nodes.filter((n) => n.descendants > 0).map((n) => n.id)) : new Set();
@@ -5501,7 +5615,10 @@ async function mountTraceExplorer(body: HTMLElement, traceId: string, source: st
   function draw() {
     const model = projectSpans(trace, collapsed);
     if (focus && !model.nodes.some((n) => n.id === focus)) focus = null;
-    graph.update(focusGraph(model, focus), selected, { refit });
+    graph.update(focusGraph(model, focus), selected, {
+      refit,
+      ...(model.duplicates.length ? { note: `${model.duplicates.length} duplicate span ID${model.duplicates.length === 1 ? "" : "s"} (first occurrence shown): ${model.duplicates.slice(0, 3).join(", ")}${model.duplicates.length > 3 ? "…" : ""}` } : {}),
+    });
     refit = false;
     const span = spans.find((s) => s.id === selected);
     focusBtn.hidden = !span;
@@ -5955,9 +6072,11 @@ function renderArtifacts() {
     const empty = document.createElement("div");
     empty.className = "flat-row empty-row";
     const title = document.createElement("strong");
-    title.textContent = "Loom offline";
+    title.textContent = loomAuthRefused ? "Loom not authorized" : "Loom offline";
     const text = document.createElement("p");
-    text.textContent = "The Loom server is not reachable, so no artifacts are visible.";
+    text.textContent = loomAuthRefused
+      ? "Loom refused the connection, so no artifacts are visible. Set LOOM_SERVER_TOKEN and restart the IDE."
+      : "The Loom server is not reachable, so no artifacts are visible.";
     empty.append(title, text);
     list.append(empty);
     return;
@@ -6281,6 +6400,9 @@ function buildChatContext(owner = captureExecutionOwner()): Record<string, strin
   }
   if (selectedSessionId) context.session_id = selectedSessionId;
   if (selectedAgentId) context.agent_id = selectedAgentId;
+  // Loom files this request's trace under the active project.
+  const project = activeLocalProjectName();
+  if (project) context.project = project;
   return Object.keys(context).length > 0 ? context : undefined;
 }
 
@@ -6384,6 +6506,7 @@ function addChatMessage(
     traceBtn.textContent = "View trace ›";
     traceBtn.addEventListener("click", () => { void openTraceDialog(reply.trace_id as string); });
     msg.append(traceBtn);
+    if (live) knowledgeGraph.tracesChanged();
   }
 
   if (who === "loom" && live) {
@@ -6438,6 +6561,10 @@ interface StreamReplyState {
   runId: string;
   /** The turn's cost from the completion event (USD); null = unknown. */
   costUsd: number | null;
+  /** The turn's trace ID from the completion event (loom.proto
+      WeaveProgress.trace_id, field 25); null when the server recorded no
+      trace for the turn — the mirror of the unary path's reply.trace_id. */
+  traceId: string | null;
   finished: boolean;
   /** True once this stream has triggered the chat-panel expansion. */
   expanded: boolean;
@@ -6454,6 +6581,16 @@ function scrollChat() {
 function renderChatControls() {
   const stop = $("#chat-stop") as HTMLButtonElement | null;
   if (stop) stop.hidden = !(chatInFlight > 0 && activeStreamId !== null);
+}
+
+/** The trace ID carried by one WeaveProgress event, if any. The SSE wire
+    is snake_case (`trace_id`); a camelCase `traceId` is accepted only as
+    a defensive alias. Blank values are not a trace — the server sends an
+    empty trace_id on intermediate events. */
+function streamTraceId(e: LoomStreamEvent["event"] & object): string | null {
+  const raw = (e as { trace_id?: unknown; traceId?: unknown }).trace_id
+    ?? (e as { traceId?: unknown }).traceId;
+  return typeof raw === "string" && raw.trim() ? raw.trim() : null;
 }
 
 /** A streamed weave's progress: partial tokens, tool lifecycle, and
@@ -6485,6 +6622,15 @@ function handleStreamEvent(p: LoomStreamEvent) {
     const cost = (e as { cost?: { total_cost_usd?: number } }).cost?.total_cost_usd;
     if (typeof cost === "number" && st.costUsd === null) {
       st.costUsd = cost;
+    }
+    // The same completion event carries the turn's trace ID
+    // (WeaveProgress.trace_id, set on COMPLETED and FAILED, empty on
+    // intermediate events). First non-empty observation wins, mirroring
+    // the unary path's reply.trace_id; a turn with no tracer stays null
+    // instead of inventing an ID.
+    if (st.traceId === null) {
+      const traceId = streamTraceId(e);
+      if (traceId) st.traceId = traceId;
     }
     if (e.is_tool_started || e.is_tool_completed) {
       renderToolLine(st, e);
@@ -6781,6 +6927,7 @@ function finishStream(
       costUsd: st.costUsd,
       costSource: st.costUsd === null ? undefined : "weave completion event",
       sessionId: st.sessionId,
+      traceId: st.traceId,
     });
     setSphereState("idle");
     return;
@@ -6795,10 +6942,20 @@ function finishStream(
       window.setTimeout(() => {
         void getLoomStatus().then((s) => {
           loomReconnecting = false;
-          setLoomReachable(s.online);
+          setLoomReachable(s.online, s.detail);
         });
       }, 3000);
     }
+    // A 401 is not a disconnection either (issue 014's sibling): the server
+    // is up but refused the credential. Name it, flip the pill to
+    // "not authorized", and do not schedule a reconnect re-probe — a
+    // restart is required, so re-probing would only re-confirm the 401.
+    // Inline auth test (not isLoomAuthError): this handler is sliced out
+    // and run standalone in chat-lifecycle.test.ts, where only
+    // isLoomConnectionError is whitelisted — keep the literal in sync with
+    // isLoomAuthError above.
+    const authFailure = error !== undefined && /HTTP 40[13]|authentication required|unauthenticated|unauthorized/i.test(error);
+    if (authFailure) setLoomReachable(false, error);
     const note = document.createElement("p");
     note.className = "chat-stopped error";
     // A validation rejection is not a disconnection (issue 014): the
@@ -6806,7 +6963,9 @@ function finishStream(
     const wasDisconnected = error !== undefined && isLoomConnectionError(new Error(error));
     note.textContent = wasDisconnected
       ? `Loom stopped answering: ${error}.`
-      : `Loom rejected the turn: ${error ?? "unknown error"}.`;
+      : authFailure
+        ? `Loom is not authorized: ${error}. Set LOOM_SERVER_TOKEN and restart the IDE, then send your message again.`
+        : `Loom rejected the turn: ${error ?? "unknown error"}.`;
     st.msg.append(note);
     if (st.text.trim()) {
       // A partial reply is real content: keep it for the conversation,
@@ -6823,6 +6982,7 @@ function finishStream(
         costUsd: st.costUsd,
         costSource: st.costUsd === null ? undefined : "weave completion event",
         sessionId: st.sessionId,
+        traceId: st.traceId,
       });
       setSphereState("error");
       return;
@@ -6830,7 +6990,9 @@ function finishStream(
     addChatError(
       wasDisconnected
         ? `Could not reach Loom: ${error ?? "unknown error"}. Start the Loom service and send your message again.`
-        : `Loom rejected the message: ${error ?? "unknown error"}.`,
+        : authFailure
+          ? `Loom is not authorized: ${error ?? "unknown error"}. Set LOOM_SERVER_TOKEN and restart the IDE, then send your message again.`
+          : `Loom rejected the message: ${error ?? "unknown error"}.`,
     );
     recordRunSettle(st.runId, {
       status: "failed",
@@ -6839,6 +7001,7 @@ function finishStream(
       costUsd: st.costUsd,
       costSource: st.costUsd === null ? undefined : "weave completion event",
       sessionId: st.sessionId,
+      traceId: st.traceId,
     });
     setSphereState("error");
     // Return the failed text to the composer so it survives a close —
@@ -6869,7 +7032,21 @@ function finishStream(
       costUsd: st.costUsd,
       costSource: st.costUsd === null ? undefined : "weave completion event",
       sessionId: st.sessionId,
+      traceId: st.traceId,
     });
+    // A streamed turn links to its live trace exactly like the unary
+    // path's "View trace ›" button (addChatMessage): the trace ID came
+    // from the completion event, so the button opens that turn's trace.
+    if (st.traceId) {
+      const traceBtn = document.createElement("button");
+      traceBtn.type = "button";
+      traceBtn.className = "chat-trace";
+      traceBtn.textContent = "View trace ›";
+      const traceId = st.traceId;
+      traceBtn.addEventListener("click", () => { void openTraceDialog(traceId); });
+      st.msg.append(traceBtn);
+      knowledgeGraph.tracesChanged();
+    }
     if (st.sessionId && !sessions.some((s) => s.id === st.sessionId)) {
       await refreshSessions();
     }
@@ -7005,13 +7182,20 @@ async function sendChatUnary(
       localStorage.setItem(CHAT_DRAFT_KEY, clean);
     }
     const connectionFailure = isLoomConnectionError(err);
-    if (connectionFailure) setLoomReachable(false);
     const detail = err instanceof Error ? err.message : String(err);
+    // Inline auth test (not isLoomAuthError): this function is sliced out
+    // and run standalone in chat-lifecycle.test.ts — keep the literal in
+    // sync with isLoomAuthError above.
+    const authFailure = /HTTP 40[13]|authentication required|unauthenticated|unauthorized/i.test(detail);
+    if (connectionFailure) setLoomReachable(false);
+    if (authFailure) setLoomReachable(false, detail);
     if (connectionFailure) {
       const guidance = /looms serve|Start the Loom/i.test(detail)
         ? ""
         : " Start the Loom service and send your message again.";
       addChatError(`Could not reach Loom: ${detail}.${guidance}`);
+    } else if (authFailure) {
+      addChatError(`Loom is not authorized: ${detail}. Set LOOM_SERVER_TOKEN and restart the IDE, then send your message again.`);
     } else {
       // A validation rejection is not a disconnection (issue 014).
       addChatError(`Loom rejected the message: ${detail}.`);
@@ -7108,6 +7292,7 @@ async function sendChat(text: string) {
     startedAt,
     runId,
     costUsd: null,
+    traceId: null,
     finished: false,
     expanded: false,
   };
@@ -7199,7 +7384,7 @@ function renderSessionBar() {
     sessions.length === 0
       ? loomReachable
         ? "No sessions yet"
-        : "The Loom server is offline. Sessions are unavailable"
+        : `${loomDownClause()}. Sessions are unavailable`
       : sessions.length === SESSIONS_LIMIT
         ? "Showing 500 sessions — there may be more"
         : "Conversation session";
@@ -7234,7 +7419,7 @@ function renderAgentBar() {
     agents.length === 0
       ? loomReachable
         ? "No agents registered"
-        : "The Loom server is offline — agents are unavailable"
+        : `${loomDownClause()} — agents are unavailable`
       : "Agent";
 }
 
@@ -7698,7 +7883,11 @@ function loadChatForWork(workId: string | null, sessionId: string | null) {
   const key = workId ?? UNASSIGNED_KEY;
   const cached = chatCache.get(key);
   if (cached && cached.length > 0) {
+    // Cache-first: show the cached copy now, then replace it with the
+    // selected session's recorded history once that fetch succeeds. Without
+    // the fetch, picking another session kept showing this work's last chat.
     renderChatMessages(cached);
+    if (sessionId) void loadChatHistory(sessionId, workId);
     return;
   }
   if (sessionId) {
@@ -7715,9 +7904,11 @@ async function loadChatHistory(sessionId: string, workId: string | null) {
   try {
     const messages = await getSessionHistory(sessionId);
     setLoomReachable(true);
+    // The selection moved on while this was loading: leave the log alone.
+    if (selectedSessionId !== sessionId) return;
     const msgs: CachedChatMsg[] = messages.flatMap((m) =>
       m.content && m.content.trim()
-        ? [{ who: m.role === "user" ? "user" : "loom", text: m.content }]
+        ? [m.role === "user" ? { who: "user", text: recordedUserRequest(m.content) } : { who: "loom", text: m.content }]
         : [],
     );
     if (workId) {
@@ -8287,7 +8478,7 @@ function buildArmRow(exp: Experiment, arm: ExperimentArm): HTMLElement {
   run.disabled = !loomReachable || arm.status === "running";
   run.title = loomReachable
     ? "Runs this arm as a real Loom request in the current session."
-    : "The Loom server is offline — an arm run needs it.";
+    : `${loomDownClause()} — an arm run needs it.`;
   run.addEventListener("click", () => runExperimentArm(exp, arm));
   actions.append(run);
   if (arm.status === "running") {
@@ -8505,7 +8696,7 @@ async function clearExperimentDecisionHandler(expId: string) {
 /** Run one arm as a real Loom request in the current session. */
 async function runExperimentArm(exp: Experiment, arm: ExperimentArm) {
   if (!loomReachable) {
-    addChatError("The Loom server is offline — an arm run needs it.");
+    addChatError(`${loomDownClause()} — an arm run needs it.`);
     return;
   }
   // Capture the work at send time: the reply (and the session link) belong
@@ -8632,7 +8823,6 @@ const ALL_VIEWS: Mode[] = [
   "artifacts",
   "knowledge",
   "feed",
-  "executions",
 ];
 
 // The workspace destinations offered from the View menu. Spatial leads so
@@ -8662,7 +8852,7 @@ function layoutOrbitalNav() {
   nav.dataset.orbit = orbit.fits ? "ring" : "clamped";
 }
 
-const VIEW_MENU_MODES = ["spatial", "code", "experiment", "work", "agents", "knowledge", "executions"] as const;
+const VIEW_MENU_MODES = ["spatial", "code", "experiment", "work", "agents", "knowledge"] as const;
 
 let appMenu: ReturnType<typeof installAppMenu> | null = null;
 
@@ -8798,13 +8988,31 @@ function currentLoomState(): SphereState {
     document.querySelector<HTMLInputElement>("#chat-text")?.value ?? "", sphereState === "completed");
 }
 
+/** A supervisor update: re-probe the gateway when the backend comes up or
+    goes away, so the pill and the views follow the backend's lifecycle. */
+function applyBackendStatus(next: LoomBackendStatus) {
+  const was = backendStatus?.phase;
+  backendStatus = next;
+  // Startup could not reach the backend: now that it is up, start over so
+  // every view loads from loom.db.
+  if (next.phase === "ready" && isTauri && !workspaceConnected && workspaceError) {
+    location.reload();
+    return;
+  }
+  if (next.phase !== was && (next.phase === "ready" || loomReachable)) {
+    void getLoomStatus().then((s) => setLoomReachable(s.online, s.detail));
+  }
+  renderStatusPill();
+}
+
 function renderStatusPill() {
   const pill = $("#loom-status");
   const text = $("#loom-status-text");
+  const backendPill = loomReachable ? null : backendOfflinePill(backendStatus);
   if (!loomStatusKnown) {
-    text.textContent = "Checking Loom…";
+    text.textContent = backendPill?.text ?? "Checking Loom…";
     pill.classList.remove("live");
-    pill.title = "Checking whether the Loom server answers on localhost:5006.";
+    pill.title = backendPill?.title ?? "Checking whether the Loom server answers on localhost:5006.";
   } else if (loomReconnecting) {
     text.textContent = "Reconnecting…";
     pill.classList.remove("live");
@@ -8824,12 +9032,25 @@ function renderStatusPill() {
     pill.classList.remove("live");
     pill.title =
       "The Loom server answers on localhost:5006, but no Loom-level response has been verified yet.";
+  } else if (loomAuthRefused) {
+    // The probe answered 401: the server is up but refused the credential,
+    // so the pill must not say "offline" or "start the server".
+    text.textContent = "Loom not authorized";
+    pill.classList.remove("live");
+    pill.title =
+      "Loom refused the connection (HTTP 401). The server requires auth: set LOOM_SERVER_TOKEN and restart the IDE.";
+  } else if (backendPill) {
+    text.textContent = backendPill.text;
+    pill.classList.remove("live");
+    pill.title = backendPill.title;
   } else {
     text.textContent = "Loom offline";
     pill.classList.remove("live");
     pill.title =
       "The Loom server is not reachable at localhost:5006. Start the server to connect.";
   }
+  const owner = loomReachable ? backendOwnerNote(backendStatus) : "";
+  if (owner) pill.title += ` ${owner}`;
   const state = currentLoomState();
   pill.title += ` ${CAPTIONS[state]}`;
   pill.dataset.state = state;
@@ -8844,7 +9065,7 @@ function setMode(next: Mode) {
     closeMenus();
     return;
   }
-  const previousMode = mode;
+  if (mode === "knowledge" && next !== "knowledge") closeGraphCompanion();
   if (document.body.classList.contains("left-open")) closeLeftDrawer(false);
   if (mode === "spatial") spatialPane = { tab: rightTab, open: rightOpen };
   else otherPane = { tab: rightTab, open: rightOpen };
@@ -8862,9 +9083,6 @@ function setMode(next: Mode) {
   const search = document.querySelector<HTMLElement>(".search-wrap");
   if (search) $(next === "knowledge" ? "#knowledge-search-slot" : "#work-search-slot").append(search);
   if (next === "knowledge" || next === "spatial") { void knowledge?.refresh(); }
-  if (previousMode === "executions") trajectoryView?.stop();
-  if (next === "executions") traceBrowser?.start();
-  if (next === "executions") void trajectoryView?.start(($("#trajectory-project") as HTMLInputElement).value.trim());
   for (const id of ALL_VIEWS) {
     const el = document.getElementById(`view-${id}`);
     if (el) el.hidden = id !== next;
@@ -9033,6 +9251,7 @@ function initCodeEditor() {
 // ---------------------------------------------------------------------------
 
 async function init() {
+  if (isTauri) await connectWorkspaceAtStartup();
   loadLayers();
   installLocalProjects(document.getElementById("local-project-controls")!);
   applyLayerClasses();
@@ -9049,6 +9268,8 @@ async function init() {
   // Chat starts empty, with a short hint. A draft typed earlier is
   // restored, so closing the panel never loses an unsent message.
   showChatHint();
+  if (workspaceError) addChatError(`Your work could not be loaded from Loom, so changes will not be saved yet: ${workspaceError}`);
+  if (workspaceNotesError) addChatError(`Your existing Knowledge notes could not be imported into Loom (they are untouched on disk): ${workspaceNotesError}`);
   restoreChatDraft();
   renderStatusPill();
   $("#chat-text").addEventListener("input", saveChatDraft);
@@ -9084,6 +9305,10 @@ async function init() {
     await listen<StreamEnvelope<unknown>>("loom-skills", (event) => {
       handleSkillImportEvent(event.payload);
     });
+    await listen<LoomBackendStatus>(BACKEND_STATUS_EVENT, (event) => {
+      applyBackendStatus(event.payload);
+    });
+    void getLoomBackendStatus().then((s) => { if (s) applyBackendStatus(s); }).catch(() => {});
   }
   const stopBtn = $("#chat-stop") as HTMLButtonElement | null;
   if (stopBtn) stopBtn.addEventListener("click", () => {
@@ -9103,7 +9328,7 @@ async function init() {
   knowledge = installKnowledge(() => setMode("knowledge"), (count, failed) => { pendingKnowledge = count; knowledgeFailed = failed; renderStatusPill(); }, refreshSpatialVault, (container) => { knowledgeEvidenceHost = container; renderEvidence(); }, (skillName) => {
     const owner = captureExecutionOwner();
     return trackUnaryExecution(owner, "Skill classification", () => classifySkill(skillName, owner.workId, owner.intentId));
-  }, (parent, notes, edges) => knowledgeGraph.render(parent, notes, edges));
+  }, (parent, notes, edges) => knowledgeGraph.render(parent, notes, edges), () => closeGraphCompanion());
   installSpatialWorkbench((object) => {
     switch (object) {
       case "Overview": setMode("spatial"); break;
@@ -9348,7 +9573,7 @@ async function init() {
   // not flash "offline" while the server is actually up.
   try {
     const status = await getLoomStatus();
-    setLoomReachable(status.online);
+    setLoomReachable(status.online, status.detail);
   } catch {
     setLoomReachable(false);
   }
@@ -9508,32 +9733,39 @@ async function init() {
 
   // The header pill is also the re-check control: click to probe again.
   $("#loom-status").addEventListener("click", () => {
-    void getLoomStatus().then((s) => setLoomReachable(s.online));
+    if (backendWantsRetry(backendStatus)) {
+      void restartLoomBackend().then(applyBackendStatus).catch(() => {});
+    }
+    void getLoomStatus().then((s) => setLoomReachable(s.online, s.detail));
   });
   $("#session-delete").addEventListener("click", () => { void deleteSelectedSession(); });
   $("#session-resume").addEventListener("click", () => { void resumeSelectedSession(); });
   initAgentsView();
   initFeedView();
   trajectoryView = installTrajectoryView();
-  // Executions opens traces on Knowledge → Graph, in place; the chat reply button keeps its dialog.
+  // Both discovery and native durable trajectories belong to Knowledge → Graph.
+  // Preserve exact IDs and trace source; do not create an inferred graph link.
   const openOnGraph = (id: string, source: string, recorded?: ImportedTrace) => {
-    knowledgeGraph.openRecordedTrace(id, source, recorded);
+    closeGraphCompanion();
     if (knowledge?.showGraph) knowledge.showGraph(); else setMode("knowledge");
+    knowledgeGraph.openRecordedTrace(id, source, recorded);
     openRight("trace");
   };
   traceBrowser = installTraceBrowser(openOnGraph);
-  $("#executions-trace-form").addEventListener("submit", (ev) => {
+  $("#graph-trace-form").addEventListener("submit", (ev) => {
     ev.preventDefault();
-    const id = ($("#executions-trace-id") as HTMLInputElement).value.trim();
+    const id = ($("#graph-trace-id") as HTMLInputElement).value.trim();
     if (id) openOnGraph(id, traceBrowser?.source() ?? "");
   });
+  $("#graph-browser-close").addEventListener("click", closeGraphCompanion);
+  $("#graph-history-close").addEventListener("click", closeGraphCompanion);
 
   // Continuous re-probe while offline (§2.2.3): the connection state
   // revalidates itself every 10 s instead of staying stale. The one-shot
   // re-check after a stream error stays for its faster first response.
   window.setInterval(() => {
     if (document.hidden || !loomStatusKnown || loomReachable) return;
-    void getLoomStatus().then((s) => setLoomReachable(s.online));
+    void getLoomStatus().then((s) => setLoomReachable(s.online, s.detail));
   }, 10000);
 
   // Provider A/B and workflow schedules.

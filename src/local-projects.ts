@@ -6,6 +6,15 @@ import {
   type LocalProjects,
 } from "./api";
 
+let activeProjectName: string | null = null;
+
+/** The active local project's name, or null when none is selected or the
+    projects have not loaded. Requests send it so Loom files their traces
+    under this project. */
+export function activeLocalProjectName(): string | null {
+  return activeProjectName;
+}
+
 /** Local project records are distinct from Loom sessions and Phoenix projects. */
 export function installLocalProjects(host: HTMLElement) {
   const details = document.createElement("details");
@@ -20,7 +29,7 @@ export function installLocalProjects(host: HTMLElement) {
   const select = document.createElement("select");
   select.id = "local-project-select";
   const notice = document.createElement("p");
-  notice.textContent = "Project-linked sessions are unavailable. Legacy session and workflow actions do not link to local projects; trace references are not automatic.";
+  notice.textContent = "Conversations record their traces under the active project. Sessions and workflows are not linked to local projects.";
   notice.className = "kg-hint";
   const create = document.createElement("form");
   const name = document.createElement("input");
@@ -68,6 +77,7 @@ export function installLocalProjects(host: HTMLElement) {
   let canReload = false;
   function draw() {
     const active = data?.projects.find((item) => item.id === data?.active_project_id);
+    activeProjectName = active?.name.trim() || null;
     summary.textContent = active ? `Local project: ${active.name}` : "Local project";
     select.replaceChildren();
     if (!data?.projects.length) {

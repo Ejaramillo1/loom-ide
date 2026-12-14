@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import type { HistoryMessage, Trace, TraceSpan } from "./api";
-import { buildFlow, classifySpan, discloseFlow, flowRelated, flowRootSpan, hiddenBy, recordedParent, revealFlowPath, spanCategorySource } from "./trace-flow";
+import { buildFlow, classifySpan, discloseFlow, disconnectedRootIds, flowIntegrity, flowRelated, flowRootSpan, hiddenBy, recordedParent, revealFlowPath, spanCategorySource } from "./trace-flow";
 import { conversationTurns, historyExtras, prettyJson, sessionCostTotal, sessionLabel, toolCallFacts, toolResultView, turnCostLabel } from "./session-conversation";
 
 let t = 0;
@@ -209,6 +209,27 @@ describe("buildFlow", () => {
     }
   });
 
+  it("reports true missing parents and invalid ancestry independent of layout and disclosure", () => {
+    const root = span("root", "", "agent.chat");
+    const child = span("child", "root", "llm.completion");
+    const orphan = span("orphan", "not-recorded", "tool.execute");
+    const a = span("a", "b", "agent.chat");
+    const b = span("b", "a", "llm.completion");
+    const self = span("self", "self", "tool.execute");
+    const tail = span("tail", "a", "tool.execute");
+    const data = trace([root, child, orphan, a, b, self, tail]);
+    const flow = buildFlow(data, new Set(), "all");
+    const integrity = flowIntegrity(data, flow);
+    expect(integrity.missingParents).toEqual(["orphan"]);
+    expect(integrity.invalidAncestry).toEqual(["a", "b", "self", "tail"]);
+    expect(integrity.missingParents).not.toContain("child");
+    // The same raw trace has the same integrity regardless of visible nodes.
+    const filtered = discloseFlow(flow, flow.start!, new Set(), false).flow;
+    expect(flowIntegrity(data, filtered)).toEqual(integrity);
+    const separateRoot = { ...trace([child]), root_span: root };
+    expect(flowIntegrity(separateRoot, buildFlow(separateRoot))).toEqual({ missingParents: [], invalidAncestry: [] });
+  });
+
   it("distinguishes recorded empty input and output from missing attributes", () => {
     const root = span("root", "", "agent.chat", { "input.value": "", "output.value": "" });
     const tool = span("tool", "root", "agent.tool_execution", { "openinference.span.kind": "TOOL", "output.value": "" });
@@ -217,6 +238,46 @@ describe("buildFlow", () => {
     const absent = buildFlow(trace([span("bare", "", "agent.chat")]), new Set(), "all");
     expect(absent.nodes.map((n) => n.id)).not.toContain("input");
     expect(absent.nodes.map((n) => n.id)).not.toContain("output");
+  });
+
+  it("dedupes repeated span IDs by identity and reports them instead of silently dropping them", () => {
+    t = 0;
+    const first = span("dup", "", "agent.chat");
+    const second = { ...span("dup", "other", "llm.call"), status: "error" };
+    const flow = buildFlow(trace([first, second, span("other", "", "agent.chat")]), new Set(), "all");
+    expect(flow.duplicates).toEqual(["dup"]);
+    expect(flow.spans).toBe(2);
+    expect(flow.nodes.filter((n) => n.id === "span:dup")).toHaveLength(1);
+    // The first occurrence wins: the dropped copy's parent and error status do not leak in.
+    expect(flow.parents.get("dup")).toBeUndefined();
+    expect(flow.errors).toBe(0);
+    expect(buildFlow(trace([span("a", "", "agent.chat")]), new Set(), "all").duplicates).toEqual([]);
+  });
+
+  it("names disconnected roots other than the main one, so the summary can point at them", () => {
+    t = 0;
+    const root = span("root", "", "agent.chat");
+    const orphan = span("orphan", "missing", "agent.chat");
+    const a = span("a", "b", "agent.chat");
+    const b = span("b", "a", "llm.call");
+    const data = trace([root, orphan, a, b]);
+    const flow = buildFlow(data, new Set(), "all");
+    expect(disconnectedRootIds(flow, flowRootSpan(data, flow)?.id)).toEqual(["orphan", "a", "b"]);
+    expect(disconnectedRootIds(flow, undefined)).toEqual(["root", "orphan", "a", "b"]);
+    expect(disconnectedRootIds(buildFlow(trace([root]), new Set(), "all"), "root")).toEqual([]);
+  });
+
+  it("names a cut recorded parent on a spine stop, the way branch stops already do", () => {
+    t = 0;
+    const a = span("a", "b", "agent.chat");
+    const b = span("b", "a", "llm.call");
+    const flow = buildFlow(trace([a, b]), new Set(), "all");
+    expect(flow.nodes.find((n) => n.id === "span:a")?.parentName).toBe("llm.call");
+    expect(flow.nodes.find((n) => n.id === "span:b")?.parentName).toBe("agent.chat");
+    // A missing parent has no name to show; an ordinary root has no cut parent.
+    const orphan = buildFlow(trace([span("orphan", "gone", "agent.chat"), span("root", "", "agent.chat")]), new Set(), "all");
+    expect(orphan.nodes.find((n) => n.id === "span:orphan")?.parentName).toBeUndefined();
+    expect(orphan.nodes.find((n) => n.id === "span:root")?.parentName).toBeUndefined();
   });
 
   it("distinguishes recorded parents from missing, absent, and invalid parents", () => {
@@ -322,6 +383,16 @@ describe("buildFlow", () => {
         expect(flow.edges).toContainEqual(expect.objectContaining({ from: `span:${parent}`, to: `span:${childId}`, rel: "contains" }));
       }
     }
+  });
+
+  it("orders equal start times by the server's recorded span order, not by span ID", () => {
+    t = 0;
+    const root = { ...span("z-root", "", "agent.chat"), start_time_us: 10 };
+    const child = { ...span("a-child", "z-root", "llm.call"), start_time_us: 10 };
+    const other = { ...span("m-other", "z-root", "llm.call"), start_time_us: 10 };
+    const flow = buildFlow(trace([root, child, other]), new Set(), "all");
+    const spine = flow.nodes.filter((n) => n.row === 0 && n.kind === "span").sort((a, b) => a.col - b.col);
+    expect(spine.map((n) => n.span!.id)).toEqual(["z-root", "a-child", "m-other"]);
   });
 
   it("keeps the recorded root in the trace summary even when a tied child sorts first", () => {
@@ -714,5 +785,38 @@ describe("WP01 telemetry fidelity: unknown is not zero, empty is not missing", (
       { text: null, hint: "Recorded an empty result." },
       { text: "rows", hint: null },
     ]);
+  });
+});
+
+describe("one trace view", () => {
+  // The Graph shows a trace at the overview level only. Opening every folded
+  // group ("Expand all") must reveal exactly the spans the former "All spans"
+  // level showed, so dropping the level switch loses nothing.
+  it("Expand all at the overview level shows every span the All spans level showed", () => {
+    const root = span("root", "", "server.StreamWeave");
+    const chat = span("chat", root.id, "agent.chat_with_progress");
+    const spans = [
+      root, chat,
+      span("save1", chat.id, "session_store.save_message"),
+      span("save2", chat.id, "session_store.save_message"),
+      span("recall", chat.id, "graph_memory.recall"),
+      span("q1", "recall", "sqlite.graph_memory.search_entities"),
+      span("q2", "recall", "sqlite.graph_memory.list_entities"),
+      span("llm", chat.id, "llm.completion"),
+      span("tool", chat.id, "agent.tool_execution"),
+      span("task", "tool", "task_manager.close"),
+      span("bus", "tool", "bus.publish"),
+    ];
+    const t = trace(spans);
+    const everyGroup = new Set(spans.map((s) => `group:${s.id}`));
+    const allLevel = buildFlow(t, new Set(), "all");
+    const expanded = buildFlow(t, everyGroup, "overview");
+    const shown = (f: ReturnType<typeof buildFlow>) => spans.filter((s) => f.owner.get(s.id) === `span:${s.id}`).map((s) => s.id).sort();
+    expect(shown(allLevel)).toEqual(spans.map((s) => s.id).sort());
+    expect(shown(expanded)).toEqual(shown(allLevel));
+    // Folded, the internal steps sit in groups and no span is lost.
+    const folded = buildFlow(t, new Set(), "overview");
+    expect(folded.nodes.some((n) => n.kind === "group")).toBe(true);
+    expect(spans.every((s) => folded.owner.has(s.id))).toBe(true);
   });
 });

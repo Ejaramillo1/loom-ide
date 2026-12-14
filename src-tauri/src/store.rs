@@ -13,6 +13,8 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::workspace_api::{self, Columns, Mirror, NOT_CONNECTED};
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkItem {
     pub id: String,
@@ -213,6 +215,56 @@ pub struct IntentStore {
     path: PathBuf,
     active_intent_id: Option<String>,
     intents: Vec<Intent>,
+    persist: Persist,
+    /// The active intent as last written to the backend (remote mode).
+    active_synced: std::sync::Mutex<Option<String>>,
+}
+
+/// Where a store writes: its legacy JSON file (tests and older data), the
+/// backend's loom.db (`workspace_api`), or nowhere yet (pending connect).
+#[derive(Debug)]
+pub(crate) enum Persist {
+    File,
+    Pending,
+    Remote(std::sync::Mutex<Mirror>),
+}
+
+impl Persist {
+    /// Remote sync, or None when the caller should write its file.
+    pub(crate) fn sync<T: Serialize>(
+        &self,
+        items: &[T],
+        id: impl Fn(&T) -> &str,
+        cols: impl Fn(&T) -> Columns,
+    ) -> Option<Result<(), String>> {
+        match self {
+            Persist::File => None,
+            Persist::Pending => Some(Err(NOT_CONNECTED.into())),
+            Persist::Remote(m) => Some(
+                m.lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .sync(items, id, cols),
+            ),
+        }
+    }
+}
+
+fn intent_cols(i: &Intent) -> Columns {
+    Columns {
+        title: i.statement.clone(),
+        status: i.status.clone(),
+        ..Default::default()
+    }
+}
+
+fn work_cols(w: &WorkItem) -> Columns {
+    Columns {
+        title: w.title.clone(),
+        status: w.status.clone(),
+        intent_id: w.intent_id.clone().unwrap_or_default(),
+        session_id: w.session_id.clone().unwrap_or_default(),
+        ..Default::default()
+    }
 }
 
 impl IntentStore {
@@ -221,6 +273,7 @@ impl IntentStore {
     /// be read or parsed is **never** overwritten — it is moved aside to
     /// `<name>.corrupt-<unix-secs>` and loading fails with a message
     /// telling the user where the file went.
+    #[cfg_attr(not(test), allow(dead_code))] // file mode: tests and legacy data
     pub fn load(path: PathBuf) -> Result<Self, String> {
         match fs::read_to_string(&path) {
             Ok(text) => match serde_json::from_str::<IntentsFile>(&text) {
@@ -259,6 +312,8 @@ impl IntentStore {
                         path,
                         active_intent_id: file.active_intent_id,
                         intents: file.intents,
+                        persist: Persist::File,
+                        active_synced: Default::default(),
                     };
                     if changed {
                         store.save()?;
@@ -279,6 +334,8 @@ impl IntentStore {
                     path,
                     active_intent_id: None,
                     intents: Vec::new(),
+                    persist: Persist::File,
+                    active_synced: Default::default(),
                 };
                 store.save()?;
                 Ok(store)
@@ -291,6 +348,24 @@ impl IntentStore {
     /// it, then rename over the live file, so a crash mid-write can never
     /// leave a truncated store behind.
     pub fn save(&self) -> Result<(), String> {
+        if let Some(result) = self.persist.sync(&self.intents, |i| &i.id, intent_cols) {
+            result?;
+            let mut synced = self.active_synced.lock().unwrap_or_else(|e| e.into_inner());
+            if *synced != self.active_intent_id {
+                match &self.active_intent_id {
+                    Some(id) => workspace_api::put_ui(
+                        workspace_api::SCOPE_INTENTS,
+                        "active_intent_id",
+                        &serde_json::Value::String(id.clone()),
+                    )?,
+                    None => {
+                        workspace_api::delete_ui(workspace_api::SCOPE_INTENTS, "active_intent_id")?
+                    }
+                }
+                *synced = self.active_intent_id.clone();
+            }
+            return Ok(());
+        }
         if let Some(parent) = self.path.parent() {
             fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
@@ -313,6 +388,36 @@ impl IntentStore {
             }
         }
         Ok(())
+    }
+
+    /// A store that holds nothing until `connect` (see workspace_api).
+    pub fn pending() -> Self {
+        Self {
+            path: PathBuf::new(),
+            active_intent_id: None,
+            intents: Vec::new(),
+            persist: Persist::Pending,
+            active_synced: Default::default(),
+        }
+    }
+
+    /// Load from the backend and write through to it from now on.
+    pub fn connect(&mut self, fallback_order: &[String]) -> Result<(), String> {
+        let (mirror, mut intents) =
+            Mirror::load::<Intent>(workspace_api::KIND_INTENT, fallback_order)?;
+        let mut seen = std::collections::HashSet::new();
+        intents.retain(|i| seen.insert(i.id.clone()));
+        let active = workspace_api::list_ui(workspace_api::SCOPE_INTENTS)?
+            .remove("active_intent_id")
+            .and_then(|v| v.as_str().map(str::to_string));
+        let synced = active.clone();
+        let active = active.filter(|a| intents.iter().any(|i| &i.id == a));
+        self.intents = intents;
+        self.active_intent_id = active;
+        self.active_synced = std::sync::Mutex::new(synced);
+        self.persist = Persist::Remote(std::sync::Mutex::new(mirror));
+        // Writes a dropped dangling active pointer back, nothing else.
+        self.save()
     }
 
     /// (active intent id, all intents, newest first).
@@ -596,6 +701,7 @@ impl IntentStore {
 pub struct WorkStore {
     path: PathBuf,
     items: Vec<WorkItem>,
+    persist: Persist,
 }
 
 /// Monotonic per-process counter so two items created in the same nanosecond
@@ -619,6 +725,7 @@ fn new_id() -> String {
 }
 
 /// Path for a preserved copy of a corrupt store file, next to the original.
+#[cfg_attr(not(test), allow(dead_code))] // file mode: tests and legacy data
 fn corrupt_backup_path(path: &PathBuf) -> PathBuf {
     let mut p = path.clone().into_os_string();
     p.push(format!(".corrupt-{}", now_unix_secs()));
@@ -631,6 +738,7 @@ impl WorkStore {
     /// it is moved aside to `<name>.corrupt-<unix-secs>` and loading fails
     /// with a message telling the user where the file went, so no data is
     /// silently destroyed.
+    #[cfg_attr(not(test), allow(dead_code))] // file mode: tests and legacy data
     pub fn load(path: PathBuf) -> Result<Self, String> {
         match fs::read_to_string(&path) {
             Ok(text) => match serde_json::from_str::<Vec<WorkItem>>(&text) {
@@ -657,7 +765,11 @@ impl WorkStore {
                             ));
                         }
                     }
-                    let store = Self { path, items };
+                    let store = Self {
+                        path,
+                        items,
+                        persist: Persist::File,
+                    };
                     if store.items.len() != before {
                         store.save()?;
                     }
@@ -676,12 +788,33 @@ impl WorkStore {
                 let store = Self {
                     path,
                     items: Vec::new(),
+                    persist: Persist::File,
                 };
                 store.save()?;
                 Ok(store)
             }
             Err(e) => Err(format!("Cannot read {}: {e}", path.display())),
         }
+    }
+
+    /// A store that holds nothing until `connect` (see workspace_api).
+    pub fn pending() -> Self {
+        Self {
+            path: PathBuf::new(),
+            items: Vec::new(),
+            persist: Persist::Pending,
+        }
+    }
+
+    /// Load from the backend and write through to it from now on.
+    pub fn connect(&mut self, fallback_order: &[String]) -> Result<(), String> {
+        let (mirror, mut items) =
+            Mirror::load::<WorkItem>(workspace_api::KIND_WORK_ITEM, fallback_order)?;
+        let mut seen = std::collections::HashSet::new();
+        items.retain(|w| seen.insert(w.id.clone()));
+        self.items = items;
+        self.persist = Persist::Remote(std::sync::Mutex::new(mirror));
+        Ok(())
     }
 
     pub fn items(&self) -> Vec<WorkItem> {
@@ -692,6 +825,9 @@ impl WorkStore {
     /// it, then rename over the live file, so a crash mid-write can never
     /// leave a truncated store behind.
     pub fn save(&self) -> Result<(), String> {
+        if let Some(result) = self.persist.sync(&self.items, |w| &w.id, work_cols) {
+            return result;
+        }
         if let Some(parent) = self.path.parent() {
             fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
