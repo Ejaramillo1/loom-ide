@@ -149,6 +149,22 @@ export function createKnowledgeGraph(deps: KnowledgeGraphDeps) {
   let hawkSelected = "", hawkDetail: HawkRecordedSession | null = null, hawkDetailError = "", hawkDetailLoading = false, hawkGen = 0;
   let overview: ImportedTraceOverview | null = null, overviewError = "";
   let loading: Promise<void> | null = null, loaded = false;
+  /** A press is in progress inside the graph; redraws wait for its release. */
+  let pointerHeld = false, drawPending = false;
+  const trackedHosts = new WeakSet<HTMLElement>();
+  function trackPointer(el: HTMLElement) {
+    if (trackedHosts.has(el)) return;
+    trackedHosts.add(el);
+    el.addEventListener("pointerdown", (ev) => { if (ev.button === 0) pointerHeld = true; }, true);
+  }
+  const release = () => {
+    if (!pointerHeld) return;
+    pointerHeld = false;
+    // After the click: it is dispatched right after pointerup, on the element
+    // that was pressed. A deferred redraw runs once it has been handled.
+    if (drawPending) setTimeout(() => { if (!pointerHeld && drawPending) { drawPending = false; draw(); } }, 0);
+  };
+  for (const t of ["pointerup", "pointercancel", "blur"] as const) window.addEventListener(t, release, true);
   /** New traces were recorded since the overview loaded; the next showing reloads it. */
   let stale = false;
   let focus: string | null = null, selected: string | null = null;
@@ -418,7 +434,7 @@ export function createKnowledgeGraph(deps: KnowledgeGraphDeps) {
   }
 
   function render(parent: HTMLElement, nextNotes: KnowledgeNote[], nextEdges: KnowledgeEdge[]) {
-    if (parent !== host) cardOn = false;
+    if (parent !== host) { cardOn = false; trackPointer(parent); }
     host = parent; notes = nextNotes; edges = nextEdges;
     if (stale && !loading) { stale = false; load(true); } else load();
     draw();
@@ -426,6 +442,10 @@ export function createKnowledgeGraph(deps: KnowledgeGraphDeps) {
 
   function draw() {
     if (!host || !host.isConnected) return;
+    // A redraw replaces every element. One that lands between a press and its
+    // release would swap the pressed button for a new one and the click would
+    // be lost, so a redraw waits until the pointer is released (see below).
+    if (pointerHeld) { drawPending = true; return; }
     const previousSources = document.querySelector<HTMLDetailsElement>(".kg-sources");
     if (previousSources) sourcesOpen = previousSources.open;
     const headerActive = (document.activeElement as HTMLElement | null)?.closest(".knowledge-graph-head")
