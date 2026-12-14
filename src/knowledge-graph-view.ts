@@ -30,6 +30,9 @@ export interface KnowledgeGraphDeps {
   openNote(id: string): void;
   showTraceInspector?(): void;
   setTraceInspector?(panel: HTMLElement | null): void;
+  /** Graph-owned discovery and durable-history companions; never another workspace page. */
+  browseTraces?(): void;
+  browseDurableHistory?(): void;
 }
 
 const FLOW_TYPES: FlowType[] = ["input", "prompt", "agent", "llm", "tool", "result", "memory", "other"];
@@ -497,6 +500,7 @@ export function createKnowledgeGraph(deps: KnowledgeGraphDeps) {
       const st = stage(lineage, backdrop, flow, !!tracePane);
       body.append(st);
       root.append(body);
+      controls.append(exploreMenu());
       mountHead(root, meta, controls);
       host.replaceChildren(root);
       restoreHeaderFocus(headerFocus, inputSelection);
@@ -704,9 +708,23 @@ export function createKnowledgeGraph(deps: KnowledgeGraphDeps) {
       try { source ? localStorage.setItem(TRACE_SOURCE_KEY, source) : localStorage.removeItem(TRACE_SOURCE_KEY); } catch { /* storage unavailable */ }
       draw();
     });
-    const note = el("p", "Retained trajectory history needs the trajectory gateway; its status is under View → Executions.", "kg-gateway-note");
+    const note = el("p", "Durable trajectory history requires an authorized gateway. Open Graph → Durable history to check availability; an HTTP 404 does not provide recorded events.", "kg-gateway-note");
     wrap.append(p, src, note); details.append(wrap);
     return details;
+  }
+
+  /** Keep discovery available in both the graph overview and open trace mode. */
+  function exploreMenu() {
+    const explore = el("details", "", "kg-explore-menu");
+    const summary = el("summary", "Explore", "btn ghost");
+    summary.title = "Find traces or inspect authenticated durable history";
+    summary.dataset.headerFocus = "explore";
+    explore.append(summary);
+    const options = el("div", "", "kg-explore-options");
+    if (deps.browseTraces) options.append(btn("Find traces", () => { explore.open = false; deps.browseTraces!(); }));
+    if (deps.browseDurableHistory) options.append(btn("Durable history", () => { explore.open = false; deps.browseDurableHistory!(); }));
+    explore.append(options);
+    return explore;
   }
 
   function toolbar() {
@@ -748,6 +766,7 @@ export function createKnowledgeGraph(deps: KnowledgeGraphDeps) {
     refresh.disabled = sessionsRefreshing || !!loading;
     refresh.title = "Reload Loom sessions and their conversation history; not a live execution feed.";
     bar.append(q, legend, sessionPicker, refresh, reload);
+    bar.append(exploreMenu());
     if (deps.loadHawkSessions && deps.loadHawkSession) bar.append(hawkPanel());
     return bar;
   }
