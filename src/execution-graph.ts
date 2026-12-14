@@ -95,6 +95,13 @@ export function projectSpans(trace: Trace, collapsed: ReadonlySet<string> = new 
   return { axis: "time", nodes, edges, duplicates, groups };
 }
 
+/** Start with roots and one level of their children; preserve disconnected roots. */
+export function initialSpanCollapse(trace: Trace): Set<string> {
+  return new Set(projectSpans(trace).nodes
+    .filter((n) => n.parent !== undefined && n.descendants > 0)
+    .map((n) => n.id));
+}
+
 const dataOf = (e: TraceEvent): Record<string, unknown> => {
   const raw: unknown = JSON.parse(e.eventJson);
   const d = raw && typeof raw === "object" ? (raw as Record<string, unknown>).data : undefined;
