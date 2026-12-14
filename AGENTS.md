@@ -49,8 +49,8 @@ that item blocked, and move to the next independent item. Never report
 - Reserved to Eduardo — stop and ask via the relay before: spending money,
   deletions, permission changes, and publishing (GitHub posts/PRs/comments,
   blog/LinkedIn, Obsidian).
-- CI note: `.github/workflows/ci.yml` triggers only on pushes/PRs to
-  `tauri-prototype`; a PR targeting `main` will not run CI.
+- CI note: `.github/workflows/ci.yml` runs on pushes and PRs to `main` and
+  `tauri-prototype`.
 - Never delete a file unless the task names it explicitly.
 - No new dependencies. Work only inside /home/ed/loom-ide-tauri.
 - No React — the frontend is vanilla TypeScript. Do not add packages to the

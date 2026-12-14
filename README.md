@@ -7,6 +7,9 @@ the 3D scene live in the desktop app, while agents, sessions, and traces live
 in the Loom server it connects to. Without that server running, the app still
 opens, but in a degraded mode.
 
+Ownership boundaries and the phased structure plan are in
+[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+
 A hobby project merging **Living Workbench's visual workspace** and the
 **Human-Centered Development Environment's work and file tools** into one
 desktop application, with a **Babylon.js spatial workbench** scene. The goal

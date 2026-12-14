@@ -2,8 +2,8 @@
 
 This document is for the **Tauri 2 prototype** in this repo: a Rust backend
 (`src-tauri/`) with a TypeScript frontend (`src/`). It is not the old
-eframe/egui app — that one lives in `src/main.rs` with the root `Cargo.toml`
-and `run.sh`, is deprecated, and is not built by any command here.
+eframe/egui app — that one lives in `native-app/` (its own `Cargo.toml`), is
+marked deprecated in its README, and is not built by any command here.
 
 All commands below are typed in a terminal, from the repo folder
 (the folder containing `package.json`).
