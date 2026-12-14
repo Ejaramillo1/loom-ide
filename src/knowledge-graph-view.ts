@@ -473,6 +473,7 @@ export function createKnowledgeGraph(deps: KnowledgeGraphDeps) {
       const st = stage(lineage, backdrop, flow, !!tracePane);
       body.append(st);
       root.append(body);
+      controls.append(exploreMenu());
       mountHead(root, meta, controls);
       host.replaceChildren(root);
       restoreHeaderFocus(headerFocus, inputSelection);
@@ -685,6 +686,20 @@ export function createKnowledgeGraph(deps: KnowledgeGraphDeps) {
     return details;
   }
 
+  /** Keep discovery available in both the graph overview and open trace mode. */
+  function exploreMenu() {
+    const explore = el("details", "", "kg-explore-menu");
+    const summary = el("summary", "Explore", "btn ghost");
+    summary.title = "Find traces or inspect authenticated durable history";
+    summary.dataset.headerFocus = "explore";
+    explore.append(summary);
+    const options = el("div", "", "kg-explore-options");
+    if (deps.browseTraces) options.append(btn("Find traces", () => { explore.open = false; deps.browseTraces!(); }));
+    if (deps.browseDurableHistory) options.append(btn("Durable history", () => { explore.open = false; deps.browseDurableHistory!(); }));
+    explore.append(options);
+    return explore;
+  }
+
   function toolbar() {
     const bar = el("div", "", "kg-toolbar");
     const q = el("input", "", "kg-search"); q.type = "search"; q.placeholder = "Find agent, session, project or note"; q.value = search; q.setAttribute("aria-label", "Find in graph"); q.dataset.headerFocus = "search";
@@ -724,13 +739,7 @@ export function createKnowledgeGraph(deps: KnowledgeGraphDeps) {
     refresh.disabled = sessionsRefreshing || !!loading;
     refresh.title = "Reload Loom sessions and their conversation history; not a live execution feed.";
     bar.append(q, legend, sessionPicker, refresh, reload);
-    const explore = el("details", "", "kg-explore-menu");
-    const summary = el("summary", "Explore", "btn ghost"); summary.title = "Find traces or inspect authenticated durable history";
-    explore.append(summary);
-    const options = el("div", "", "kg-explore-options");
-    if (deps.browseTraces) options.append(btn("Find traces", () => { explore.open = false; deps.browseTraces!(); }));
-    if (deps.browseDurableHistory) options.append(btn("Durable history", () => { explore.open = false; deps.browseDurableHistory!(); }));
-    explore.append(options); bar.append(explore);
+    bar.append(exploreMenu());
     if (deps.loadHawkSessions && deps.loadHawkSession) bar.append(hawkPanel());
     return bar;
   }
