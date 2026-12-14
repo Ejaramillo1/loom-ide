@@ -6471,6 +6471,7 @@ function addChatMessage(
     traceBtn.textContent = "View trace ›";
     traceBtn.addEventListener("click", () => { void openTraceDialog(reply.trace_id as string); });
     msg.append(traceBtn);
+    if (live) knowledgeGraph.tracesChanged();
   }
 
   if (who === "loom" && live) {
@@ -7009,6 +7010,7 @@ function finishStream(
       const traceId = st.traceId;
       traceBtn.addEventListener("click", () => { void openTraceDialog(traceId); });
       st.msg.append(traceBtn);
+      knowledgeGraph.tracesChanged();
     }
     if (st.sessionId && !sessions.some((s) => s.id === st.sessionId)) {
       await refreshSessions();
