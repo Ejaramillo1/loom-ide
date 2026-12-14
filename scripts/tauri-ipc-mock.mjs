@@ -57,6 +57,9 @@ function install(fx) {
     hawk_recorded_sessions: () => window.__hawkError ? Promise.reject(window.__hawkError) : fx.hawkSessions ?? [],
     hawk_recorded_session: a => fx.hawkDetails?.[a.sessionId] ?? Promise.reject('Hawk session unavailable'),
     // Local IDE stores with nothing in them, so the rest of boot (Executions included) installs.
+    // The workspace is already imported and holds no durable UI state.
+    workspace_connect: () => ({ already_imported: true, counts: null, notes: null, notes_error: null, local_storage: {} }),
+    workspace_local_storage_set: () => null,
     get_work_items: () => [],
     get_attention: () => [],
     get_experiments: () => [],

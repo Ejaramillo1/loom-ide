@@ -26,5 +26,9 @@ tauri-plugin-log = "2"
 uuid = { version = "1", features = ["v4"] }
 sha2 = "0.10"
 
+# Job Objects: a Desktop-started backend dies with Desktop (backend.rs).
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading"] }
+
 [dev-dependencies]
 tauri = { version = "2.12.5", features = ["test"] }
