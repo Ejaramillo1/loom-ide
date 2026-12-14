@@ -149,6 +149,8 @@ export function createKnowledgeGraph(deps: KnowledgeGraphDeps) {
   let hawkSelected = "", hawkDetail: HawkRecordedSession | null = null, hawkDetailError = "", hawkDetailLoading = false, hawkGen = 0;
   let overview: ImportedTraceOverview | null = null, overviewError = "";
   let loading: Promise<void> | null = null, loaded = false;
+  /** New traces were recorded since the overview loaded; the next showing reloads it. */
+  let stale = false;
   let focus: string | null = null, selected: string | null = null;
   // Drill-down path (project › agent › session); only its lineage is drawn.
   let path: Level[] = [], projectOverview: ImportedTraceOverview | null = null;
@@ -275,7 +277,9 @@ export function createKnowledgeGraph(deps: KnowledgeGraphDeps) {
   function setPath(next: Level[]) {
     ++projectGen; path = next; projectOverview = null; projectLoading = false; projectError = "";
     focus = null; selected = target(); trace = null; search = ""; page = { offset: 0, search: "" }; view = null;
-    if (path.length) void loadProject(); else draw();
+    if (path.length) void loadProject();
+    else if (stale && !loading) { stale = false; load(true); }
+    else draw();
   }
 
 
@@ -416,7 +420,7 @@ export function createKnowledgeGraph(deps: KnowledgeGraphDeps) {
   function render(parent: HTMLElement, nextNotes: KnowledgeNote[], nextEdges: KnowledgeEdge[]) {
     if (parent !== host) cardOn = false;
     host = parent; notes = nextNotes; edges = nextEdges;
-    load();
+    if (stale && !loading) { stale = false; load(true); } else load();
     draw();
   }
 
@@ -1136,7 +1140,7 @@ export function createKnowledgeGraph(deps: KnowledgeGraphDeps) {
     const fact = (k: string, v: string) => { if (v) facts.append(el("dt", k), el("dd", v)); };
     const raw = n.id.slice(n.id.indexOf(":") + 1);
     if (n.kind !== "more" && raw !== n.label) fact("ID", raw);
-    fact("Recorded in", n.sources.map((s) => s === "loom" ? "connected Loom" : s === "imported" ? "imported traces" : s === "lineage" ? "Loom session lineage" : "vault note").join(", "));
+    fact("Recorded in", n.sources.map((s) => s === "loom" ? "connected Loom" : s === "imported" ? "stored traces (loom.db)" : s === "lineage" ? "Loom session lineage" : "vault note").join(", "));
     const parentOf = m.edges.find((e) => e.kind === "parent" && e.to === n.id)?.from;
     const childrenOf = m.edges.filter((e) => e.kind === "parent" && e.from === n.id).map((e) => e.to);
     if (n.kind === "session") {
@@ -1628,5 +1632,14 @@ export function createKnowledgeGraph(deps: KnowledgeGraphDeps) {
     return sec;
   }
 
-  return { render, reload: () => load(true), openRecordedTrace };
+  /** A conversation recorded a new trace: reload what the graph shows now if
+      it is on screen, else on its next showing. */
+  function tracesChanged() {
+    if (!host?.isConnected || host.closest("[hidden]")) { stale = true; return; }
+    if (path.length) { stale = true; void loadProject(); return; }
+    if (loading) { stale = true; return; }
+    load(true);
+  }
+
+  return { render, reload: () => load(true), openRecordedTrace, tracesChanged };
 }
