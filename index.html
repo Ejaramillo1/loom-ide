@@ -256,7 +256,7 @@
               <div class="trace-browser">
                 <aside class="trace-browser-groups" aria-label="Trace groups">
                   <section>
-                    <h3>Projects <small>imported spans</small></h3>
+                    <h3>Projects <small>stored traces</small></h3>
                     <div id="trace-browser-projects" class="trace-facets"></div>
                   </section>
                   <section>
@@ -265,16 +265,16 @@
                     <div id="trace-browser-loom-sessions" class="trace-facets trace-facets-scroll"></div>
                   </section>
                   <section>
-                    <h3>Recorded sessions <small>session.id on imported spans</small></h3>
+                    <h3>Recorded sessions <small>recorded session IDs</small></h3>
                     <p id="trace-browser-sessions-empty" class="trajectory-empty" hidden>No imported span records a session.</p>
                     <div id="trace-browser-sessions" class="trace-facets trace-facets-scroll"></div>
                   </section>
                   <section>
-                    <h3>Agents <small>top 25, imported spans</small></h3>
+                    <h3>Agents <small>top 25, stored traces</small></h3>
                     <div id="trace-browser-agents" class="trace-facets trace-facets-scroll"></div>
                   </section>
                 </aside>
-                <section class="trace-browser-main" aria-label="Imported traces">
+                <section class="trace-browser-main" aria-label="Recorded traces">
                   <div class="trace-browser-filters">
                     <input id="trace-browser-search" type="search" spellcheck="false" placeholder="Search root span, trace ID, agent or session" aria-label="Search imported traces">
                     <label class="trace-browser-check"><input id="trace-browser-referenced" type="checkbox"> <span id="trace-browser-referenced-label">Referenced in loom-experiments</span></label>
