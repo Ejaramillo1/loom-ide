@@ -121,7 +121,13 @@ fn feed_path(project: &str, cursor: Option<&str>, limit: u32) -> String {
 }
 
 fn offline(addr: &str, err: String) -> String {
-    format!("FEED_OFFLINE: Loom is not reachable at {addr}. {err}")
+    // The transport error usually already says "Loom is unavailable at
+    // {addr}"; don't repeat the address. A timeout carries no such prefix.
+    if err.contains("Loom is unavailable") {
+        format!("FEED_OFFLINE: {err}")
+    } else {
+        format!("FEED_OFFLINE: Loom is unavailable at {addr}. {err}")
+    }
 }
 
 fn unsupported(addr: &str) -> String {
@@ -148,7 +154,8 @@ fn classify(status: u16, body: &[u8], addr: &str, project: &str) -> Result<Value
         200..=299 => {}
         401 => {
             return Err(format!(
-                "FEED_AUTH_INVALID: Loom rejected the native credential (expired, wrong \
+                "FEED_AUTH_INVALID: Loom is not authorized for this Feed request \
+                 (HTTP 401) — the native credential was rejected (expired, wrong \
                  issuer or audience, or this Loom has no JWT authenticator). Sign in with \
                  `loom login` or set {FEED_TOKEN_ENV}, then restart the IDE."
             ));
@@ -453,6 +460,29 @@ mod tests {
             assert!(err.starts_with(want), "{status}: {err}");
             assert!(!err.contains("Bearer"), "{err}");
         }
+    }
+
+    #[test]
+    fn auth_and_offline_errors_use_distinct_words() {
+        // A 401 must read as "not authorized", never as "unavailable".
+        let (addr, handle) = stub(
+            "401 Unauthorized",
+            r#"{"code":16,"message":"verified authentication required"}"#,
+        );
+        let err = read_page_at(&addr, Ok("t".into()), "demo", None, 50).unwrap_err();
+        handle.join().unwrap();
+        assert!(err.starts_with("FEED_AUTH_INVALID:"), "{err}");
+        assert!(err.contains("not authorized"), "{err}");
+        assert!(err.contains("HTTP 401"), "{err}");
+        assert!(!err.contains("unavailable"), "{err}");
+
+        // A refused connection must read as "unavailable", never as auth.
+        // Port 1 on loopback refuses immediately with nothing listening.
+        let err = read_page_at("127.0.0.1:1", Ok("t".into()), "demo", None, 50).unwrap_err();
+        assert!(err.starts_with("FEED_OFFLINE:"), "{err}");
+        assert!(err.contains("unavailable"), "{err}");
+        assert!(!err.contains("not authorized"), "{err}");
+        assert!(!err.contains("AUTH"), "{err}");
     }
 
     #[test]
