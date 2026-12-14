@@ -6,6 +6,7 @@
 // server is not reachable, the calls fail and the UI says so.
 
 import { invoke } from "@tauri-apps/api/core";
+import type { LoomBackendStatus } from "./backend-status";
 import type { FeedPage } from "./feed";
 
 /// The four autonomy levels, least to most permissive. Mirrors the backend.
@@ -145,6 +146,14 @@ export interface WeaveProgressEvent {
   message?: string;
   tool_name?: string;
   partial_content?: string;
+  /** Trace ID of the turn (loom.proto WeaveProgress.trace_id, field 25):
+      set on the terminal COMPLETED event and on the FAILED event, empty
+      on intermediate events and when no tracer recorded the turn. The SSE
+      wire is snake_case; `traceId` is accepted as a defensive alias only. */
+  trace_id?: string;
+  traceId?: string;
+  /** The turn's CostInfo on the completion event (snake_case on the wire). */
+  cost?: { total_cost_usd?: number };
   is_token_stream?: boolean;
   token_count?: number;
   is_tool_started?: boolean;
@@ -978,6 +987,15 @@ export async function getLoomStatus(): Promise<LoomStatus> {
   return invoke<LoomStatus>("get_loom_status");
 }
 
+/** The supervised local backend (Tauri only; null in the browser preview). */
+export async function getLoomBackendStatus(): Promise<LoomBackendStatus | null> {
+  if (!IN_TAURI) return null;
+  return invoke<LoomBackendStatus>("loom_backend_status");
+}
+
+/** Ask the supervisor to retry starting the local backend. */
+export const restartLoomBackend = () => invokeCmd<LoomBackendStatus>("loom_backend_restart");
+
 async function loomRequest(path: string, body?: object, timeoutMs?: number): Promise<any> {
   const response = await fetch(`/api/loom${path}`, {
     method: body ? "POST" : "GET",
@@ -1371,6 +1389,8 @@ export interface ImportedTrace {
   session: string;
   has_error: boolean;
   referenced: boolean;
+  /** live, archive:<sha256> or phoenix:<sha256> (backend trace store). */
+  source?: string;
 }
 
 export interface TraceFacet { value: string; count: number }
@@ -1406,18 +1426,6 @@ export interface ImportedTraceQuery {
 
 export async function listImportedTraces(query: ImportedTraceQuery): Promise<ImportedTracePage> {
   return invokeCmd<ImportedTracePage>("list_imported_traces", { query });
-}
-
-/** Store a live trace (named by a chat reply) in the trace database so it
- *  survives Loom restarts and Loom's in-memory trace limit. Best-effort:
- *  errors are for diagnostics only. */
-export async function captureLiveTrace(traceId: string): Promise<unknown> {
-  return invokeCmd<unknown>("capture_live_trace", { traceId });
-}
-
-/** Copy an existing imported archive into installation-owned storage. */
-export async function persistImportedTraceArchive(sourceDir?: string): Promise<string> {
-  return invokeCmd<string>("persist_imported_trace_archive", { sourceDir: sourceDir || null });
 }
 
 /** Imported traces counted per recorded (project, agent, session); "" = not recorded. */
@@ -1507,6 +1515,21 @@ export const restoreKnowledge = (id: string, original: string, revision: string)
 export const exportKnowledgeCanvas = () => vaultInvoke<string>("knowledge_export_canvas");
 export const syncKnowledge = () => vaultInvoke<number>("knowledge_sync_from_loom");
 export const knowledgeSignature = () => vaultInvoke<VaultSignature>("knowledge_signature");
+export interface WorkspaceConnectReport {
+  already_imported: boolean;
+  counts: Record<string, number> | null;
+  /** Knowledge vault import counts, or why it stopped. */
+  notes: Record<string, number> | null;
+  notes_error: string | null;
+  /** Durable localStorage values held by the backend. */
+  local_storage: Record<string, string>;
+}
+/** Import Desktop's legacy data once and load every store from loom.db. */
+export const connectWorkspace = (localStorage: Record<string, string>) =>
+  invokeCmd<WorkspaceConnectReport>("workspace_connect", { localStorage });
+/** Mirror one durable localStorage write (null removes the key). */
+export const setWorkspaceLocalStorage = (key: string, value: string | null) =>
+  invokeCmd<void>("workspace_local_storage_set", { key, value });
 export const saveCanvasLayout = (positions: { id: string; x: number; y: number }[]) =>
   vaultInvoke<void>("knowledge_canvas_layout_save", { positions });
 export const loadCanvasLayout = () =>

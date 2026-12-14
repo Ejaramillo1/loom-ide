@@ -15,14 +15,6 @@ const KIND_LABEL: Record<ExecNode["kind"], string> = {
   span: "span", model: "model call", tool: "tool call", event: "event", error: "error", group: "collapsed group",
 };
 
-function niceStep(extentUs: number, ticks = 6): number {
-  const raw = extentUs / ticks;
-  const pow = 10 ** Math.floor(Math.log10(Math.max(raw, 1)));
-  return [1, 2, 5, 10].map((m) => m * pow).find((s) => s >= raw) ?? pow * 10;
-}
-
-const fmtUs = (us: number) => us >= 1_000_000 ? `${(us / 1_000_000).toFixed(us % 1_000_000 ? 1 : 0)} s` : `${(us / 1000).toFixed(us % 1000 ? 1 : 0)} ms`;
-
 export function createExecutionGraph(host: HTMLElement, handlers: GraphHandlers) {
   const toolbar = document.createElement("div");
   toolbar.className = "exec-toolbar";
@@ -76,20 +68,119 @@ export function createExecutionGraph(host: HTMLElement, handlers: GraphHandlers)
     applyView();
   }
 
+  /** Spans: connected-node hierarchy, not a time-based waterfall. */
+  function drawHierarchy(at: Map<string, GraphLayout["placed"][number]>) {
+    if (!graph) return;
+    const ancestors = new Set<string>();
+    let current = selected;
+    while (current && !ancestors.has(current) && at.has(current)) {
+      ancestors.add(current);
+      current = at.get(current)?.node.parent ?? null;
+    }
+    const focusPath = selected !== null && at.has(selected);
+    // Only recorded parent_id edges exist in this projection.
+    for (const edge of graph.edges) {
+      if (edge.kind !== "child") continue;
+      const from = at.get(edge.from), to = at.get(edge.to);
+      if (!from || !to) continue;
+      const ay = from.y + NODE_H / 2, by = to.y + NODE_H / 2;
+      const mid = (from.x + to.x) / 2;
+      const d = "M" + (from.x + 8) + " " + ay + " C" + mid + " " + ay + " " + mid + " " + by + " " + (to.x - 8) + " " + by;
+      const active = ancestors.has(edge.from) && ancestors.has(edge.to);
+      const path = svgNode("path", {
+        d, class: "exec-hierarchy-edge" + (focusPath ? active ? " exec-link-active" : " exec-link-dim" : ""),
+        "data-parent-id": edge.from, "data-child-id": edge.to,
+      });
+      const tip = svgNode("title", {});
+      tip.textContent = "Recorded parent span → child span";
+      path.append(tip);
+      svg.append(path);
+    }
+    for (const p of layout!.placed) {
+      const n = p.node, isSelected = n.id === selected;
+      const dim = focusPath && !ancestors.has(n.id);
+      const g = svgNode("g", {
+        class: "exec-hierarchy-node" + (isSelected ? " exec-selected" : "") + (dim ? " exec-dim" : ""),
+        "data-node-id": n.id, "data-kind": n.kind,
+        ...(n.parentIssue ? { "data-parent-issue": n.parentIssue } : {}),
+        transform: "translate(" + p.x + "," + p.y + ")",
+        tabindex: "0", role: "button", "aria-pressed": String(isSelected),
+        "aria-label": n.label + ", span" + (n.status ? ", " + n.status : "") +
+          (n.parentIssue ? ", unresolved parent: " + n.parentIssue : "") +
+          (n.collapsed ? ", " + n.descendants + " descendants hidden" : ""),
+      });
+      g.append(svgNode("circle", { cx: "0", cy: String(NODE_H / 2), r: "12", class: "exec-hierarchy-halo" }));
+      g.append(svgNode("circle", { cx: "0", cy: String(NODE_H / 2), r: "7", class: "exec-hierarchy-dot" }));
+      const name = svgNode("text", { x: "19", y: "16", class: "exec-hierarchy-label" });
+      name.textContent = n.label.length > 25 ? n.label.slice(0, 24) + "…" : n.label;
+      g.append(name);
+      const detail = n.parentIssue === "missing" ? "Parent not present" :
+        n.parentIssue === "cycle" ? "Parent cycle (link omitted)" :
+        n.parentIssue === "self" ? "Self-parent (link omitted)" :
+        n.collapsed ? n.descendants + " descendants hidden" :
+        /error|fail/i.test(n.status) ? "Recorded error" : "";
+      if (detail) {
+        const meta = svgNode("text", { x: "19", y: "31", class: "exec-hierarchy-meta" });
+        meta.textContent = detail;
+        g.append(meta);
+      }
+      const title = svgNode("title", {});
+      title.textContent = n.label + " · " + n.id +
+        (n.recordedParent ? " · recorded parent ID: " + n.recordedParent : " · root") +
+        (n.parentIssue ? " · unresolved: " + n.parentIssue + " (no connection invented)" : "") +
+        (n.status ? " · status: " + n.status : "");
+      g.append(title);
+      const pick = () => handlers.onSelect(n.id);
+      g.addEventListener("click", pick);
+      g.addEventListener("keydown", (ev) => {
+        const key = (ev as KeyboardEvent).key;
+        if (key === "Enter" || key === " ") { ev.preventDefault(); pick(); }
+        else if (n.descendants && ((key === "ArrowLeft" && !n.collapsed) || (key === "ArrowRight" && n.collapsed))) {
+          ev.preventDefault(); ev.stopPropagation(); handlers.onToggle(n.id);
+        } else if (key.startsWith("Arrow")) ev.stopPropagation();
+      });
+      g.addEventListener("focus", () => {
+        if (!view) return;
+        const viewport = size(), vx = view.x, vy = view.y;
+        const vw = viewport.w / view.scale, vh = viewport.h / view.scale;
+        if (p.x < vx || p.y < vy || p.x + p.w > vx + vw || p.y + NODE_H > vy + vh) {
+          view = centreOn(view, viewport, { x: p.x, y: p.y, w: p.w, h: NODE_H });
+          applyView();
+        }
+      });
+      svg.append(g);
+      if (n.descendants > 0) {
+        const t = svgNode("g", {
+          class: "exec-hierarchy-toggle", transform: "translate(" + (p.x + 189) + "," + (p.y + NODE_H / 2) + ")",
+          tabindex: "0", role: "button", "aria-expanded": String(!n.collapsed),
+          "aria-label": (n.collapsed ? "Expand " : "Collapse ") + n.label + " (" + n.descendants + " descendants)",
+        });
+        t.append(svgNode("circle", { r: "12" }));
+        const glyph = svgNode("text", { "text-anchor": "middle", y: "4" });
+        glyph.textContent = n.collapsed ? n.descendants > 99 ? "99+" : "+" + n.descendants : "−";
+        t.append(glyph);
+        const toggle = (ev: Event) => { ev.stopPropagation(); handlers.onToggle(n.id); };
+        t.addEventListener("click", toggle);
+        t.addEventListener("keydown", (ev) => {
+          if ((ev as KeyboardEvent).key === "Enter" || (ev as KeyboardEvent).key === " ") {
+            ev.preventDefault(); toggle(ev);
+          }
+        });
+        svg.append(t);
+      }
+    }
+  }
+
   function draw() {
     const focused = (document.activeElement as HTMLElement | null)?.dataset?.nodeId;
     svg.replaceChildren();
     if (!graph || !layout) { applyView(); return; }
     const at = new Map(layout.placed.map((p) => [p.node.id, p]));
     if (graph.axis === "time") {
-      const extent = Math.max(...graph.nodes.map((n) => n.end), 1), step = niceStep(extent);
-      for (let t = 0; t <= extent; t += step) {
-        const x = 24 + t * layout.pxPerUnit;
-        svg.append(svgNode("line", { x1: `${x}`, y1: "16", x2: `${x}`, y2: `${layout.height}`, class: "exec-tick" }));
-        const label = svgNode("text", { x: `${x + 3}`, y: "13", class: "exec-tick-label" });
-        label.textContent = fmtUs(t);
-        svg.append(label);
-      }
+      drawHierarchy(at);
+      applyView();
+      if (focused) svg.querySelector<SVGGElement>('[data-node-id="' + CSS.escape(focused) + '"]')?.focus();
+      return;
     }
     for (const e of graph.edges) {
       const a = at.get(e.from), b = at.get(e.to);
@@ -198,7 +289,18 @@ export function createExecutionGraph(host: HTMLElement, handlers: GraphHandlers)
       layout = layoutGraph(next, size().w);
       if (opts.refit) view = null;
       const lanes = new Set(layout.placed.map((p) => p.row)).size;
-      summary.textContent = `${next.nodes.length} ${next.nodes.length === 1 ? "node" : "nodes"} · ${lanes} ${lanes === 1 ? "lane" : "lanes"} · ${next.axis === "time" ? "time from trace start" : "recorded order, not wall-clock time"}${opts.note ? ` · ${opts.note}` : ""}`;
+      if (next.axis === "time") {
+        const missing = next.nodes.filter((n) => n.parentIssue === "missing").length;
+        const invalid = next.nodes.filter((n) => n.parentIssue === "cycle" || n.parentIssue === "self").length;
+        summary.textContent = next.nodes.length + " visible spans · " +
+          next.edges.filter((e) => e.kind === "child").length + " recorded parent links" +
+          (missing ? " · " + missing + " missing parents" : "") +
+          (invalid ? " · " + invalid + " invalid parent links" : "") +
+          (next.duplicates.length ? " · " + next.duplicates.length + " duplicate IDs" : "") +
+          (opts.note ? " · " + opts.note : "");
+      } else {
+        summary.textContent = `${next.nodes.length} ${next.nodes.length === 1 ? "node" : "nodes"} · ${lanes} ${lanes === 1 ? "lane" : "lanes"} · recorded order, not wall-clock time${opts.note ? ` · ${opts.note}` : ""}`;
+      }
       const groups = next.axis === "sequence" ? next.groups : [];
       groupBar.hidden = !groups.length;
       groupBar.replaceChildren(...groups.map((g) => {

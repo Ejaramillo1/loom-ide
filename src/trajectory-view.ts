@@ -28,7 +28,7 @@ export function classifyTrajectoryReadError(message: string): TraceProblem {
   if (/TRAJECTORY_OFFLINE:/.test(clean))
     return { state: "offline", text: "Trajectory gateway unavailable — not reachable. Is Loom running?" };
   if (/TRAJECTORY_UNSUPPORTED:/.test(clean))
-    return { state: "unsupported", text: "This Loom server does not serve durable trajectories (HTTP 404)." };
+    return { state: "unsupported", text: "Durable history is unavailable through this gateway (HTTP 404). This installation needs an authenticated trajectory gateway to access protected records." };
   if (/^TRAJECTORY_ERROR:/.test(clean))
     return { state: "error", text: `Trajectory unavailable: ${clean.replace(/^TRAJECTORY_ERROR:\s*/, "")}` };
   return classifyTrajectoryError(message);
