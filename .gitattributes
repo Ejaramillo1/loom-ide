@@ -3,3 +3,11 @@ unity-memory-palace/**/*.asset whitespace=-blank-at-eol
 unity-memory-palace/**/*.mat whitespace=-blank-at-eol
 unity-memory-palace/**/*.meta whitespace=-blank-at-eol
 unity-memory-palace/**/*.unity whitespace=-blank-at-eol
+
+# Tests read these sources as raw text and slice them on "\n" markers
+# (main.ts?raw, scripts/graph-shots.mjs, index.html, style.css). Keep them LF
+# in every checkout so core.autocrlf=true on Windows cannot break the slices.
+*.ts text eol=lf
+*.mjs text eol=lf
+*.html text eol=lf
+*.css text eol=lf

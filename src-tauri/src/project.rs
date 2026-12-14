@@ -50,6 +50,14 @@ pub struct ProjectStore {
     path: PathBuf,
     data: Projects,
     original: Option<Vec<u8>>,
+    persist: crate::store::Persist,
+}
+
+fn project_cols(p: &Project) -> crate::workspace_api::Columns {
+    crate::workspace_api::Columns {
+        title: p.name.clone(),
+        ..Default::default()
+    }
 }
 
 impl ProjectStore {
@@ -70,7 +78,40 @@ impl ProjectStore {
             path,
             data,
             original,
+            persist: crate::store::Persist::File,
         })
+    }
+
+    /// A store that holds nothing until `connect` (see workspace_api).
+    pub fn pending() -> Self {
+        Self {
+            path: PathBuf::new(),
+            data: Projects::default(),
+            original: None,
+            persist: crate::store::Persist::Pending,
+        }
+    }
+
+    /// Load from the backend and write through to it from now on.
+    pub fn connect(&mut self, fallback_order: &[String]) -> Result<(), String> {
+        use crate::workspace_api::{self as api, Mirror};
+        let (mirror, projects) = Mirror::load::<Project>(api::KIND_PROJECT, fallback_order)?;
+        let ui = api::list_ui(api::SCOPE_PROJECTS)?;
+        let active_project_id = ui
+            .get("active_project_id")
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+            .filter(|id| projects.iter().any(|p| &p.id == id));
+        let data = Projects {
+            version: 1,
+            active_project_id,
+            projects,
+        };
+        data.validate()?;
+        self.data = data;
+        self.original = None;
+        self.persist = crate::store::Persist::Remote(std::sync::Mutex::new(mirror));
+        Ok(())
     }
 
     pub fn list(&self) -> Projects {
@@ -78,6 +119,10 @@ impl ProjectStore {
     }
 
     pub fn reload(&mut self) -> Result<Projects, String> {
+        if matches!(self.persist, crate::store::Persist::Remote(_)) {
+            self.connect(&[])?;
+            return Ok(self.list());
+        }
         let current = Self::load(self.path.clone())?;
         if self.original.is_some() && current.original.is_none() {
             return Err("Local projects file is missing; existing state was preserved.".into());
@@ -88,6 +133,22 @@ impl ProjectStore {
 
     fn save(&mut self, next: Projects) -> Result<(), String> {
         next.validate()?;
+        if let Some(result) = self.persist.sync(&next.projects, |p| &p.id, project_cols) {
+            result?;
+            if next.active_project_id != self.data.active_project_id {
+                use crate::workspace_api as api;
+                match &next.active_project_id {
+                    Some(id) => api::put_ui(
+                        api::SCOPE_PROJECTS,
+                        "active_project_id",
+                        &serde_json::Value::String(id.clone()),
+                    )?,
+                    None => api::delete_ui(api::SCOPE_PROJECTS, "active_project_id")?,
+                }
+            }
+            self.data = next;
+            return Ok(());
+        }
         if let Some(parent) = self.path.parent() {
             fs::create_dir_all(parent).map_err(|error| error.to_string())?;
         }

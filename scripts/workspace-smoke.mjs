@@ -90,6 +90,13 @@ try {
   if(width<700){await evaluate(`document.getElementById('chat-text').scrollIntoView({block:'center'})`); assert.ok(await evaluate(`(()=>{const r=document.getElementById('chat-form').getBoundingClientRect();return r.top>=0&&r.bottom<innerHeight})()`),'mobile composer unreachable');await command('Page.captureScreenshot',{format:'png',captureBeyondViewport:false}).then(r=>writeFile(`${output}/mobile-chat.png`,Buffer.from(r.data,'base64')));}
   if(width<1100)await evaluate(`document.getElementById('chat-toggle').click()`);
   // Both pointer picking and keyboard activation of the actual pearl return Overview.
+  // Picking needs the bench scene, sized to the frame's current layout: the chat toggle above resizes the frame,
+  // and the engine applies the new size from a ResizeObserver a frame later. A click mapped against the stale
+  // render size lands off the pearl, so wait for load (#bench-loading hidden) and for the backing store to match
+  // the canvas's CSS box (same scale on both axes) before dispatching.
+  await waitFor(`document.getElementById('spatial-frame').contentDocument?.getElementById('bench-loading')?.hidden===true`);
+  await evaluate(`new Promise(r=>{const w=document.getElementById('spatial-frame').contentWindow;w.requestAnimationFrame(()=>w.requestAnimationFrame(r))})`);
+  await waitFor(`(()=>{const c=document.getElementById('spatial-frame').contentDocument?.querySelector('canvas');return !!c&&c.clientWidth>0&&c.clientHeight>0&&Math.abs(c.width/c.clientWidth-c.height/c.clientHeight)<0.02})()`);
   await evaluate(`window.smokeSphereSelects=0;window.addEventListener('message',e=>{if(e.data?.type==='loom-spatial-select'&&e.data.object==='Overview')window.smokeSphereSelects++});
     const d=document.getElementById('spatial-frame').contentDocument,c=d.querySelector('canvas'),r=c.getBoundingClientRect();
     c.dispatchEvent(new MouseEvent('click',{clientX:r.width/2,clientY:r.height/2,bubbles:true}));
@@ -105,7 +112,7 @@ try {
   await waitFor(`document.querySelector('.scene').dataset.mode==='spatial'`);
   assert.ok(await evaluate(`window.originalChat===document.getElementById('chat-panel') && document.getElementById('chat-text').value==='Unsent smoke-test draft'`),'draft or chat identity lost');
   // Restored orbital shortcuts route correctly; the persistent sphere returns home.
-  for(const mode of ['work','experiment','agents','knowledge','code']){
+  for(const mode of ['work','experiment','agents','feed','knowledge','code']){
    await navigateMode(mode);
    assert.equal(await evaluate(`document.querySelector('.scene').dataset.mode`),mode);
    if(mode==='work') {

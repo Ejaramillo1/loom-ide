@@ -4,10 +4,35 @@
 // of origin/dsh-trajectory-view 26125f4; the event list became the graph.
 import { trajectoryRead } from "./api";
 import { list, page, mergeEvents, validTraceId, inspectRecord, type InspectorTab, type TraceMeta, type TraceEvent } from "./trajectory";
-import { classifyTrajectoryError, focusGraph, projectTrajectory } from "./execution-graph";
+import { classifyTrajectoryError, focusGraph, projectTrajectory, type TraceProblem } from "./execution-graph";
 import { createExecutionGraph, renderInspectorTabs } from "./execution-graph-view";
 
 const TABS: readonly InspectorTab[] = ["Summary", "Input", "Output", "Timing", "Raw"];
+
+/**
+ * Map a `trajectory_read` failure to a view state. The Rust reader emits
+ * stable `TRAJECTORY_<KIND>` prefixes; legacy `Trajectory HTTP n` strings
+ * map the same way. A 401 reads as "not authorized" and a refused gateway
+ * as "unavailable" — never the other way round. Auth/denied keep the
+ * revoked latch (access lost: the view clears and stops polling) but say
+ * what happened instead of "Access revoked". Everything else falls
+ * through to `classifyTrajectoryError` (which owns the unconfigured,
+ * integrity, and validation wordings in execution-graph.ts).
+ */
+export function classifyTrajectoryReadError(message: string): TraceProblem {
+  const clean = message.replace(/^Error:\s*/, "");
+  if (/TRAJECTORY_AUTH:|Trajectory HTTP 401/.test(clean))
+    return { state: "revoked", text: "Loom is not authorized (HTTP 401) — the trajectory token was rejected. Check LOOM_TRAJECTORY_TOKEN and restart the IDE." };
+  if (/TRAJECTORY_DENIED:|Trajectory HTTP 403/.test(clean))
+    return { state: "revoked", text: "Access denied (HTTP 403) — this token has no read access to these trajectories." };
+  if (/TRAJECTORY_OFFLINE:/.test(clean))
+    return { state: "offline", text: "Trajectory gateway unavailable — not reachable. Is Loom running?" };
+  if (/TRAJECTORY_UNSUPPORTED:/.test(clean))
+    return { state: "unsupported", text: "Durable history is unavailable through this gateway (HTTP 404). This installation needs an authenticated trajectory gateway to access protected records." };
+  if (/^TRAJECTORY_ERROR:/.test(clean))
+    return { state: "error", text: `Trajectory unavailable: ${clean.replace(/^TRAJECTORY_ERROR:\s*/, "")}` };
+  return classifyTrajectoryError(message);
+}
 
 export function installTrajectoryView() {
   const el = (id: string) => document.getElementById("trajectory-" + id)!;
@@ -97,7 +122,7 @@ export function installTrajectoryView() {
     try { await fn(g); if (g === generation) offline = false; }
     catch (e) {
       if (g !== generation) return;
-      const problem = classifyTrajectoryError(e instanceof Error ? e.message : String(e));
+      const problem = classifyTrajectoryReadError(e instanceof Error ? e.message : String(e));
       if (problem.state === "revoked") { revoked = true; clear(); }
       else offline = true;
       status(problem.text, problem.state);
