@@ -29,7 +29,9 @@ const el = (tag = "div") => {
     children: kids,
     append(...items: any[]) {
       for (const item of items) {
+        item.parent?.children.splice(item.parent.children.indexOf(item), 1);
         item.parent = e;
+        item.parentElement = e;
         kids.push(item);
       }
     },
@@ -49,6 +51,8 @@ const el = (tag = "div") => {
     setAttribute(k: string, v: string) {
       e.attrs[k] = v;
     },
+    contains(child: any): boolean { return child === e || kids.some(k => k.contains?.(child)); },
+    removeAttribute(k: string) { delete e.attrs[k]; },
     addEventListener(type: string, fn: any) {
       e.handlers[type] = fn;
     },
@@ -79,6 +83,9 @@ type ChatStubs = {
   askLoom: ReturnType<typeof vi.fn>;
   recordRunStart: ReturnType<typeof vi.fn>;
   recordRunSettle: ReturnType<typeof vi.fn>;
+  captureLiveTrace: ReturnType<typeof vi.fn>;
+  trackPendingHit: ReturnType<typeof vi.fn>;
+  resolvePendingHit: ReturnType<typeof vi.fn>;
 };
 
 function defaultStubs(): ChatStubs {
@@ -106,6 +113,9 @@ function defaultStubs(): ChatStubs {
     askLoom: vi.fn(async () => ({ text: "unary reply" })),
     recordRunStart: vi.fn(() => "run-1"),
     recordRunSettle: vi.fn(),
+    captureLiveTrace: vi.fn(async () => {}),
+    trackPendingHit: vi.fn(),
+    resolvePendingHit: vi.fn(),
   };
 }
 
@@ -118,7 +128,11 @@ async function shell(stubs: ChatStubs = defaultStubs()) {
   const document = {
     getElementById: node,
     createElement: el,
+    body: el("body"),
+    querySelector: () => null,
+    querySelectorAll: () => [],
   };
+  node("chat-panel").append(node("chat-log"), node("chat-text"));
   const window = { setTimeout: vi.fn() };
   const localStorage = { getItem: vi.fn(() => null), setItem: vi.fn() };
 
@@ -135,11 +149,23 @@ async function shell(stubs: ChatStubs = defaultStubs()) {
       let abtestState = null;
       const renderWorkDetail = () => {}, renderAbtest = () => {};
       let intents = [];
+      let mode="spatial", rightTab="conversation", rightOpen=true, rightWasDrawer=false, lastFocus=null;
+      let spatialPane={tab:"conversation",open:true}, otherPane={tab:"context",open:true};
+      const ALL_VIEWS=["spatial","code","work","experiment","agents","knowledge","artifacts"];
+      const knowledge={refresh:async()=>{}};
+      // The extracted source includes Graph trace-refresh callbacks.
+      const knowledgeGraph={tracesChanged:()=>{}};
+      const closeGraphCompanion=()=>{};
+      const isRightDrawer=()=>false, resetRightColWidth=()=>{}, closeLeftDrawer=()=>{}, closeMenus=()=>{}, updateScrim=()=>{};
+      ${source.slice(source.indexOf("function applyRightPane()"),source.indexOf("/** Open the right pane"))}
+      ${source.slice(source.indexOf("function openRight("),source.indexOf("function selectRightTab("))}
+      ${source.slice(source.indexOf("function setMode(next: Mode)"),source.indexOf("// File canvas. Legacy"))}
+      applyRightPane();
       ${source.slice(source.indexOf("const AUTONOMY_LEVELS:"), source.indexOf("};", source.indexOf("const AUTONOMY_LEVELS:")) + 2)}
       ${ownershipCode}
       ${chatCode}
       return {
-        sendChat, handleStreamEvent, finishStream, cancelInFlightForAutonomyLower,
+        setMode, openRight, closeRight, sendChat, handleStreamEvent, finishStream, cancelInFlightForAutonomyLower,
         trackUnaryExecution, captureExecutionOwner,
         setWorkItems: (items) => { workItems = items; },
         setIntents: (items, active = null) => { intents = items; activeIntentId = active; },
@@ -163,24 +189,24 @@ async function shell(stubs: ChatStubs = defaultStubs()) {
     "sessions", "workItems", "selectedWorkId", "selectedSessionId", "selectedAgentId", "activeIntentId",
     "UNASSIGNED_KEY", "CHAT_DRAFT_KEY",
     "setLoomReachable", "setSphereState", "renderStatusPill", "isLoomConnectionError",
-    "addChatError", "addChatMessage", "cacheChatMessage",
+    "addChatError", "addChatMessage", "cacheChatMessage", "setReplyText",
     "refreshSessions", "refreshAgents", "setWorkSession",
     "renderWorkList", "renderSessionBar", "loadWorkArtifacts",
     "getLoomStatus", "answerClarification", "buildChatContext", "expandChatOnReply", "cancelLoomStream",
-    "askLoomStream", "askLoom", "recordRunStart", "recordRunSettle",
+    "askLoomStream", "askLoom", "recordRunStart", "recordRunSettle", "captureLiveTrace", "trackPendingHit", "resolvePendingHit",
     code + "\nreturn install();",
   )(
     document, window, (sel: string) => node(sel.slice(1)), localStorage,
     false, false, "idle",
     0, null, null,
-    [], [], null, null, null, null,
+    [], [], null, "sess-1", null, null,
     "__unassigned", "draft-key",
     stubs.setLoomReachable, stubs.setSphereState, stubs.renderStatusPill, stubs.isLoomConnectionError,
-    stubs.addChatError, stubs.addChatMessage, stubs.cacheChatMessage,
+    stubs.addChatError, stubs.addChatMessage, stubs.cacheChatMessage, (bubble: any, text: string) => { bubble.textContent = text; },
     stubs.refreshSessions, stubs.refreshAgents, stubs.setWorkSession,
     stubs.renderWorkList, stubs.renderSessionBar, stubs.loadWorkArtifacts,
     stubs.getLoomStatus, stubs.answerClarification, stubs.buildChatContext, stubs.expandChatOnReply, cancelLoomStream,
-    stubs.askLoomStream, stubs.askLoom, stubs.recordRunStart, stubs.recordRunSettle,
+    stubs.askLoomStream, stubs.askLoom, stubs.recordRunStart, stubs.recordRunSettle, stubs.captureLiveTrace, stubs.trackPendingHit, stubs.resolvePendingHit,
   );
   return { api, stubs, node, window, localStorage, cancelLoomStream };
 }
@@ -354,7 +380,7 @@ it("without a captured session, completion reports the missing identity instead 
     return new Promise<void>(() => {});
   });
   const { api } = await shell(stubs);
-
+  api.setSelectedSessionId(null);
   void api.sendChat("hello");
   api.handleStreamEvent({ requestId: sends[0], kind: "done" });
   await tick();
@@ -521,6 +547,80 @@ it("records cancelled and failed outcomes with partial flags", async () => {
   );
 });
 
+it("captures the SSE completion event's trace_id into the run record and offers a trace button", async () => {
+  const stubs = defaultStubs();
+  const sends: string[] = [];
+  stubs.askLoomStream = vi.fn((requestId: string) => {
+    sends.push(requestId);
+    return new Promise<void>(() => {});
+  });
+  const { api } = await shell(stubs);
+
+  void api.sendChat("hello");
+  const state = [...api.getActiveStreams().values()][0] as any;
+  // Intermediate events carry an empty trace_id: not a trace.
+  api.handleStreamEvent({ requestId: sends[0], kind: "progress", event: { partial_content: "par", trace_id: "" } });
+  expect(state.traceId).toBeNull();
+  // The terminal COMPLETED event sets it (loom.proto WeaveProgress.trace_id, field 25);
+  // a later event must not overwrite the first observation.
+  api.handleStreamEvent({ requestId: sends[0], kind: "progress", event: { partial_content: "partwo", trace_id: "tr-first" } });
+  api.handleStreamEvent({ requestId: sends[0], kind: "progress", event: { trace_id: "tr-second" } });
+  expect(state.traceId).toBe("tr-first");
+  api.handleStreamEvent({ requestId: sends[0], kind: "done" });
+  await tick();
+  expect(stubs.recordRunSettle).toHaveBeenCalledWith(
+    "run-1",
+    expect.objectContaining({ status: "succeeded", traceId: "tr-first", sessionId: "sess-1" }),
+  );
+  const traceBtn = state.msg.children.find((c: any) => c.className === "chat-trace");
+  expect(traceBtn?.textContent).toBe("View trace ›");
+  // The backend persists live spans itself: Desktop keeps no copy.
+  expect(stubs.captureLiveTrace).not.toHaveBeenCalled();
+});
+
+it("keeps the completion event's trace_id on a failed streamed turn", async () => {
+  const stubs = defaultStubs();
+  const sends: string[] = [];
+  stubs.askLoomStream = vi.fn((requestId: string) => {
+    sends.push(requestId);
+    return new Promise<void>(() => {});
+  });
+  const { api } = await shell(stubs);
+
+  void api.sendChat("hello");
+  api.handleStreamEvent({ requestId: sends[0], kind: "progress", event: { partial_content: "par", trace_id: "tr-fail" } });
+  api.handleStreamEvent({ requestId: sends[0], kind: "error", error: "boom" });
+  expect(stubs.recordRunSettle).toHaveBeenCalledWith(
+    "run-1",
+    expect.objectContaining({ status: "failed", partial: true, traceId: "tr-fail" }),
+  );
+  // The backend persists the failed turn's spans; Desktop keeps no copy.
+  expect(stubs.captureLiveTrace).not.toHaveBeenCalled();
+});
+
+it("leaves the run record's trace id null when the server records no trace", async () => {
+  const stubs = defaultStubs();
+  const sends: string[] = [];
+  stubs.askLoomStream = vi.fn((requestId: string) => {
+    sends.push(requestId);
+    return new Promise<void>(() => {});
+  });
+  const { api } = await shell(stubs);
+
+  void api.sendChat("hello");
+  const state = [...api.getActiveStreams().values()][0] as any;
+  api.handleStreamEvent({ requestId: sends[0], kind: "progress", event: { partial_content: "done text" } });
+  api.handleStreamEvent({ requestId: sends[0], kind: "done" });
+  await tick();
+  expect(stubs.recordRunSettle).toHaveBeenCalledWith(
+    "run-1",
+    expect.objectContaining({ status: "succeeded", traceId: null }),
+  );
+  expect(state.msg.children.some((c: any) => c.className === "chat-trace")).toBe(false);
+  // Nothing is captured by Desktop in any case.
+  expect(stubs.captureLiveTrace).not.toHaveBeenCalled();
+});
+
 
 it("keeps the Stop control when the finished request was not the only stream (review #11)", async () => {
   const stubs = defaultStubs();
@@ -568,7 +668,7 @@ it("passes the active intent's budget to the unary fallback path (W-1)", async (
   void api.sendChat("hello");
   await tick();
   expect(stubs.askLoom).toHaveBeenCalledWith(
-    "hello", undefined, undefined, expect.anything(), 3, 90, "w1", "i1",
+    "hello", "sess-1", undefined, expect.anything(), 3, 90, "w1", "i1",
   );
 });
 
@@ -627,4 +727,61 @@ it("a Manual-autonomy send is rejected at the boundary and settles", async () =>
   expect(stubs.addChatError).toHaveBeenCalled();
   const msg = String(stubs.addChatError.mock.calls.at(-1)?.[0] ?? "");
   expect(msg).toContain("Manual autonomy forbids agent chat");
+});
+
+it("keeps streaming tokens, scroll, draft and one settlement while navigating", async () => {
+ const {api,node,stubs}=await shell();
+ api.setSelectedWorkId("w1");
+ void api.sendChat("stream while navigating");
+ const [requestId,state]=[...api.getActiveStreams()][0] as [string,any];
+ const panel=node("chat-panel"), log=node("chat-log");
+ node("chat-text").value="draft during stream";
+ api.handleStreamEvent({requestId,kind:"progress",event:{partial_content:"first "}});
+ api.handleStreamEvent({requestId,kind:"progress",event:{is_tool_started:true,tool_call_id:"tool-1",tool_name:"read"}});
+ const tool=state.toolLines.get("tool-1");
+ log.scrollTop=37;
+ api.setMode("code");
+ expect(panel.parentElement).toBe(node("right-col"));
+ expect(log.scrollTop).toBe(37);
+ api.handleStreamEvent({requestId,kind:"progress",event:{partial_content:"first second "}});
+ api.setMode("spatial");
+ expect(panel.parentElement).toBe(node("spatial-chat-slot"));
+ expect(api.getActiveStreams().get(requestId)).toBe(state);
+ expect(state.text).toBe("first second ");
+ api.handleStreamEvent({requestId,kind:"progress",event:{is_tool_completed:true,tool_call_id:"tool-1",tool_name:"read",tool_success:true}});
+ expect(state.toolLines.get("tool-1")).toBe(tool);
+ expect(tool.textContent).toContain("done");
+ expect(node("chat-text").value).toBe("draft during stream");
+ api.handleStreamEvent({requestId,kind:"progress",event:{partial_content:"first second third"}});
+ api.handleStreamEvent({requestId,kind:"done"});
+ api.handleStreamEvent({requestId,kind:"done"});
+ await tick();
+ expect(stubs.cacheChatMessage).toHaveBeenCalledWith("w1","loom","first second third");
+ expect(stubs.recordRunSettle).toHaveBeenCalledTimes(1);
+ expect(api.getChatInFlight()).toBe(0);
+});
+
+it("keeps an active reply and draft when chat is closed and reopened", async () => {
+  const { api, node, stubs } = await shell();
+  api.setSelectedWorkId("w1");
+  void api.sendChat("continue while closed");
+  const [requestId, state] = [...api.getActiveStreams()][0] as [string, any];
+  const panel = node("chat-panel"), log = node("chat-log");
+  node("chat-text").value = "unsent draft";
+  log.scrollTop = 37;
+  api.closeRight(false);
+  expect(panel.hidden).toBe(true);
+  api.handleStreamEvent({ requestId, kind: "progress", event: { partial_content: "received while closed" } });
+  expect(panel.hidden).toBe(true);
+  api.openRight("conversation");
+  expect(panel.hidden).toBe(false);
+  expect(api.getActiveStreams().get(requestId)).toBe(state);
+  expect(state.bubble.textContent).toBe("received while closed");
+  expect(state.msg.parentElement).toBe(log);
+  expect(node("chat-text").value).toBe("unsent draft");
+  expect(stubs.askLoomStream).toHaveBeenCalledTimes(1);
+  api.handleStreamEvent({ requestId, kind: "done" });
+  await tick();
+  expect(stubs.cacheChatMessage).toHaveBeenCalledWith("w1", "loom", "received while closed");
+  expect(stubs.recordRunSettle).toHaveBeenCalledTimes(1);
 });

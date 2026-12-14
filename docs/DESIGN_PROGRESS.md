@@ -240,3 +240,75 @@ goes with it.
   reopening returns to the default width. Drawer behaviour is unchanged at
   narrow widths.
 
+
+
+## Spatial workspace screenshot repair — 17 November 2026
+
+Replaced the pilot's two-region Spatial shell with visible Work/chat, sphere
+and HTML navigation, and collaboration/attention regions. Chat identity and
+drafts survive routing; narrow layouts scroll instead of hiding the composer.
+The pearl renderer now uses procedural contours and a fading reflection with
+a transparent, theme-compatible iframe. Agent list/detail can be read in the
+browser through the existing gateway. No demo activity is inserted.
+
+Verification: frontend 144 tests / 16 files; Tauri 145 passed / 2 ignored;
+native 22; build, scoped fmt and Tauri release build passed. Browser viewport,
+navigation, draft, quality and recovery evidence is recorded separately in
+`babylon-migration/workspace-repair.md` and `evidence/workspace/`. No native
+window pixel or live model-turn claim. Unity Editor is not running; its legacy
+recompile command returned exit 12 and does not validate the Babylon renderer.
+
+
+## Sphere state, navigation and Work follow-up — 17 November 2026
+
+The separate floating mode menu is removed. Work/Experiments/Evidence/Agents/
+Knowledge/Code remain around the sphere per the user's clarification. The
+sphere returns to Overview, with a persistent header sphere available from
+other views. Intent & Autonomy now lives within Work. Pearl state pigment,
+shader readiness/error reporting, stream-through-navigation coverage and a
+self-starting Babylon pixel/workspace smoke are implemented. The repository
+judge uses that smoke instead of retired Unity checks. Size and background
+choices are reconciled in `babylon-migration/decisions.md`; current evidence,
+commands and limitations are in `babylon-migration/workspace-repair.md`.
+
+Attention is now shown only for nonempty attention items. Final follow-up gates:
+147 frontend tests (17 files), 145 Tauri passed / 2 ignored, 22 native passed,
+production build, src-tauri fmt, four browser viewports and 32 rendered-state
+captures passed. Shader failure/retry and empty Attention layout are included.
+See `judge/verdicts/20261117-194310.md` and its log for the actual gate results.
+
+
+## Adaptive chat below the sphere — 17 November 2026
+
+The same chat node now sits beneath the sphere and grows with response content,
+with bounded log scrolling for long replies. Orbit sizing follows stage height.
+The decorative top-right avatar sphere and Agentic Collaboration card are
+removed, and the empty context column collapses. Attention can still reveal it
+when needed; Agents remains available through its orbital route. Full details,
+measured chat heights and limits are in `babylon-migration/workspace-repair.md`.
+Final verification in `judge/verdicts/20261117-205511.md`: 147 frontend,
+145 Tauri passed / 2 ignored, 22 native, build, scoped fmt, four layouts and
+32 rendered-state captures passed. Live model turns and native-window pixels
+were not checked.
+
+
+## Conversation extends to the window bottom — 17 November 2026
+
+The Overview conversation (right column) now extends flush to the bottom of the
+window, leaving the 12px shell gap, instead of a compact card capped at 60dvh.
+The message log scrolls inside the panel while the composer stays pinned at the
+bottom; the panel height no longer grows or shrinks with reply length. The
+sphere keeps its 260px minimum. Browser smoke now asserts the panel reaches the
+bottom and that its height stays fixed while the log scrolls.
+
+## Knowledge graph project scope
+
+Selecting a trace project enters a project-only graph. Rust reads the complete
+cached import index and returns recorded groups in pages of 100 (maximum 200
+per request), independently of the overview's 1,500-group cap. The scoped
+graph does not fold sessions into "+N more"; "Load more groups" exposes the
+remaining groups. It shows only entities recorded in that project, and trace
+lists keep the project filter even for agents or sessions shared across
+projects. "All projects" restores the overview; returning from a trace keeps
+the project scope. Readable minimum zoom and the loopback trace source are
+unchanged.

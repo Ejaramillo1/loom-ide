@@ -28,6 +28,8 @@ import {
   getArtifactContent,
   getIntents,
   getLoomStatus,
+  listAgents,
+  getAgent,
   getTrace,
   getWorkItems,
   searchArtifacts,
@@ -415,14 +417,14 @@ describe("browser Loom response contract", () => {
     vi.stubGlobal("fetch", fetchMock);
     await expect(askLoom(" ")).rejects.toThrow(/Enter a message/);
     expect(fetchMock).not.toHaveBeenCalled();
-    await expect(askLoom("Question", undefined, undefined, undefined, undefined, undefined, null, null)).rejects.toThrow(/empty response/);
+    await expect(askLoom("Question", "existing", undefined, undefined, undefined, undefined, null, null)).rejects.toThrow(/empty response/);
   });
 
   it("re-reads browser work policy before a fallback dispatch", async () => {
     const fetchMock = vi.fn(async () => new Response(JSON.stringify({ text: "ok" }), { status: 200 }));
     vi.stubGlobal("fetch", fetchMock);
     const work = await addWorkItem("Original work");
-    const send = () => askLoom("Question", undefined, undefined, undefined, undefined, undefined, work.id, work.intent_id);
+    const send = () => askLoom("Question", "existing", undefined, undefined, undefined, undefined, work.id, work.intent_id);
     await send();
     await setWorkAutonomy(work.id, "manual");
     await expect(send()).rejects.toThrow(/Manual autonomy/);
@@ -482,5 +484,22 @@ describe("trace / model / artifact content / artifact search (Tauri-only wrapper
     await expect(searchArtifacts("memory")).rejects.toThrow(
       /"search_artifacts" needs the Tauri app/,
     );
+  });
+});
+
+describe("browser agent activity", () => {
+  it("uses the real read-only gateway and normalizes protojson fields", async () => {
+    const agent={id:"a1",name:"Agent fixture",status:"running",activeSessions:2,uptimeSeconds:"90",totalMessages:"4"};
+    const request=vi.fn().mockResolvedValueOnce(new Response(JSON.stringify({agents:[agent]}))).mockResolvedValueOnce(new Response(JSON.stringify(agent)));
+    vi.stubGlobal("fetch",request);
+    expect(await listAgents()).toEqual([expect.objectContaining({id:"a1",active_sessions:2,uptime_seconds:90,total_messages:4})]);
+    await getAgent("a/1");
+    expect(request).toHaveBeenLastCalledWith("/api/loom/v1/agents/a%2F1",expect.objectContaining({method:"GET"}));
+  });
+  it("refuses malformed activity instead of fabricating counts", async () => {
+    const request=vi.fn().mockResolvedValueOnce(new Response(JSON.stringify({agents:[{id:"a1",activeSessions:"bad"}]}))).mockResolvedValueOnce(new Response(JSON.stringify({agents:{}})));
+    vi.stubGlobal("fetch",request);
+    await expect(listAgents()).rejects.toThrow(/invalid agent activeSessions/);
+    await expect(listAgents()).rejects.toThrow(/invalid agents list/);
   });
 });

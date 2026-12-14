@@ -1,6 +1,9 @@
 import { loomState } from "./loom-state";
+import { applyFeedPage, classifyFeedError, clearFeedState, emptyFeedState, escapeFeedText, feedEventSummary, switchFeedProject, type FeedState } from "./feed";
 import { installKnowledge } from "./knowledge";
+import { isSafeChatHref, renderChatMarkdown } from "./chat-markdown";
 import { classifySkill } from "./api";
+import { buildAgentConfig, normalizePatterns, normalizePresets, parseSkillNames, toolChecklistRows, type AgentPresetView, type ChecklistRow } from "./agent-create";
 import { getAppearance, setAppearance } from "./theme";
 import { installSpatialWorkbench, notifySpatialVaultChanged, notifySpatialState, notifySpatialBackground } from "./spatial";
 import "./style.css";
@@ -24,6 +27,10 @@ import {
   getExperiments,
   getIntents,
   getLoomStatus,
+  getLoomBackendStatus,
+  restartLoomBackend,
+  connectWorkspace,
+  setWorkspaceLocalStorage,
   getServerConfig,
   getSession,
   getSessionHistory,
@@ -115,6 +122,7 @@ import {
   reloadAgent,
   deleteAgent,
   listAgentPresets,
+  listPatterns,
   listApps,
   deleteSession,
   resumeSession,
@@ -139,6 +147,7 @@ import {
   runMigration,
   getMcpServer,
   workMigrationPreview,
+  feedReadPage,
   cancelScheduleExecution,
   respondHumanRequest,
 } from "./api";
@@ -153,17 +162,97 @@ if (location.protocol === "file:") {
 }
 
 import { installAppMenu, textEditingActions } from "./app-menu";
+import { activeIntentHeading, intentRelation, type IntentRelation } from "./intent-relation";
+import { layoutOrbit } from "./orbit-layout";
+import { inspectorEmptyText, showModelCatalog } from "./inspector-state";
 import { listen } from "@tauri-apps/api/event";
+import { collectLocalStorage, hydrate, installMirror } from "./workspace-sync";
+import { BACKEND_STATUS_EVENT, backendOfflinePill, backendOwnerNote, backendWantsRetry, type LoomBackendStatus } from "./backend-status";
 import { applyCodeTheme, createCodeEditor, languageForPath, setCodeLanguage, type CodeEditor } from "./monaco";
+import type { Trace } from "./api";
+import { classifySpanError, focusGraph, initialSpanCollapse, inspectSpan, projectSpans, type SpanTab } from "./execution-graph";
+import { createExecutionGraph, renderInspectorTabs } from "./execution-graph-view";
+import { installTrajectoryView } from "./trajectory-view";
+import { installTraceBrowser, liveTraceRootOnly } from "./trace-browser";
+import { recordedUserRequest } from "./recorded-prompt";
+import { createKnowledgeGraph } from "./knowledge-graph-view";
+import { sessionCostTotal, sessionLabel } from "./session-conversation";
+import { activeLocalProjectName, installLocalProjects } from "./local-projects";
+import type { ImportedTrace } from "./api";
+import { getHawkRecordedSession, importedTraceOverview, importedTraceProject, listHawkRecordedSessions, listImportedTraces, lookupSessionLineage } from "./api";
+
+let traceDialogGeneration = 0;
+let trajectoryView: ReturnType<typeof installTrajectoryView> | undefined;
+let traceBrowser: ReturnType<typeof installTraceBrowser> | undefined;
+/**
+ * Graph is the only recorded-execution destination. Discovery is a temporary
+ * browser drawer; authenticated durable history is an alternate evidence layer.
+ * No extra workspace mode or new backend is introduced.
+ */
+function closeGraphCompanion() {
+  const browser = document.getElementById("graph-browser");
+  const history = document.getElementById("graph-history");
+  const graph = document.getElementById("knowledge-content");
+  if (browser) browser.hidden = true;
+  if (history) history.hidden = true;
+  if (graph) graph.hidden = false;
+  trajectoryView?.stop();
+}
+function openGraphCompanion(which: "browse" | "history") {
+  if (mode !== "knowledge") setMode("knowledge");
+  knowledge?.showGraph();
+  closeGraphCompanion();
+  const browser = document.getElementById("graph-browser");
+  const history = document.getElementById("graph-history");
+  const graph = document.getElementById("knowledge-content");
+  if (browser) browser.hidden = which !== "browse";
+  if (history) history.hidden = which !== "history";
+  if (graph) graph.hidden = which === "history";
+  if (which === "browse") {
+    traceBrowser?.start();
+    document.getElementById("graph-trace-id")?.focus();
+  } else {
+    const project = (document.getElementById("trajectory-project") as HTMLInputElement | null)?.value.trim() || "loom";
+    void trajectoryView?.start(project);
+    document.getElementById("graph-history-close")?.focus();
+  }
+}
+/** Knowledge → Graph: notes plus recorded agents, sessions and imported traces. */
+const knowledgeGraph = createKnowledgeGraph({
+  loadSessions: () => listSessions(),
+  loadOverview: () => importedTraceOverview(),
+  loadProject: (scope, offset) => importedTraceProject(scope, offset),
+  listTraces: (query) => listImportedTraces(query),
+  getTrace: (traceId, source) => getTrace(traceId, source || undefined),
+  loadHistory: (sessionId) => getSessionHistory(sessionId),
+  loadHawkSessions: () => listHawkRecordedSessions(),
+  loadHawkSession: (sessionId) => getHawkRecordedSession(sessionId),
+  lookupLineage: (sessionIds) => lookupSessionLineage(sessionIds),
+  openNote: (id) => { void knowledge?.openNote(id); },
+  showTraceInspector: () => { if (mode === "knowledge") openRight("trace"); },
+  browseTraces: () => openGraphCompanion("browse"),
+  browseDurableHistory: () => openGraphCompanion("history"),
+  setTraceInspector: (panel) => {
+    const target = document.getElementById("inspector-trace");
+    if (!target) return;
+    if (panel) target.replaceChildren(panel);
+    else {
+      const empty = document.createElement("p");
+      empty.className = "kg-hint";
+      empty.textContent = "Open a trace in Knowledge → Graph to inspect its operations.";
+      target.replaceChildren(empty);
+    }
+  },
+});
 
 // ---------------------------------------------------------------------------
 // State
 // ---------------------------------------------------------------------------
 
-type Mode = "code" | "experiment" | "work" | "agents" | "artifacts" | "spatial" | "knowledge";
+type Mode = "code" | "experiment" | "work" | "agents" | "artifacts" | "spatial" | "knowledge" | "feed";
 
 type NoteKind = "design" | "scratch";
-type RightTab = "context" | "conversation";
+type RightTab = "context" | "conversation" | "trace";
 
 const LAYERS: { id: string; label: string; desc: string }[] = [
   {
@@ -228,6 +317,11 @@ let currentNote: NoteKind | null = null;
 let artifactTab: "artifacts" | "documents" = "artifacts";
 let loomReachable = false;
 let loomVerified = false;
+/** True when the last status probe or refused request showed the server is
+    up but rejected the credential (HTTP 401): auth, not downtime. Set only
+    from a probe/refusal detail that names the auth failure; cleared by any
+    reachable probe or any plain connection failure. */
+let loomAuthRefused = false;
 /** True between a dropped connection and the next successful probe — the
     visible "reconnecting" state (Phase 3 acceptance: killing the server
     mid-session must never show a frozen UI or a stale "connected"). */
@@ -235,10 +329,37 @@ let loomReconnecting = false;
 /** False until the first status probe resolves; the UI shows a neutral
     "Checking Loom…" state instead of flashing "offline" meanwhile. */
 let loomStatusKnown = false;
+// The supervised local backend (backend.rs): starting / ready / degraded /
+// stopped. Refines the pill's offline copy; null outside Tauri.
+let backendStatus: LoomBackendStatus | null = null;
+// Desktop's data (work, intents, experiments, projects, durable
+// localStorage) lives in the backend's loom.db; init connects first.
+let workspaceConnected = false;
+let workspaceError = "";
+let workspaceNotesError = "";
+
+/** Import the legacy local data once and load it from loom.db, before
+    anything reads it. localStorage stays as a cache the backend mirrors. */
+async function connectWorkspaceAtStartup(): Promise<void> {
+  const text = document.getElementById("loom-status-text");
+  if (text) text.textContent = "Loading your work from Loom…";
+  try {
+    const report = await connectWorkspace(collectLocalStorage(localStorage));
+    hydrate(localStorage, report.local_storage);
+    installMirror(localStorage, (key, value) => setWorkspaceLocalStorage(key, value));
+    workspaceConnected = true;
+    workspaceError = "";
+    if (report.notes_error) workspaceNotesError = report.notes_error;
+  } catch (err) {
+    workspaceError = err instanceof Error ? err.message : String(err);
+    console.error("Could not load your work from Loom:", workspaceError);
+  }
+}
 let attentionItems: AttentionItem[] = [];
 let sessions: Session[] = [];
 let selectedSessionId: string | null = null;
 let sessionDetail: SessionDetail | null = null;
+let sessionDetailRequest = 0;
 let agents: Agent[] = [];
 let selectedAgentId: string | null = null;
 let selectedAgentDetail: Agent | null = null;
@@ -262,7 +383,7 @@ const EXECUTIONS_LIMIT = 500;
 const EXECUTIONS_PAGE = 10;
 let executionsShown = EXECUTIONS_PAGE;
 
-/** Tell the Unity bench the vault changed, so its portal counts update
+/** Tell the spatial bench the vault changed, so its portal counts update
     live without a manual refresh (audit A5). Selection alone does not
     change the counts, so it needs no push. */
 function refreshSpatialVault(): void {
@@ -487,11 +608,29 @@ function isLoomConnectionError(err: unknown): boolean {
   return /Loom is unavailable|Failed to fetch|NetworkError|ECONNREFUSED/i.test(msg);
 }
 
-function setLoomReachable(reachable: boolean) {
+/** A 401/403, or the server's own auth-required wording, in an error
+    string. The stream reader drops the HTTP status when the server sends
+    a JSON `message` (e.g. "verified authentication required"), so the
+    wording has to match too — see the loom_stream follow-up. */
+function isLoomAuthError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  return /HTTP 40[13]|authentication required|unauthenticated|unauthorized/i.test(msg);
+}
+
+/** First clause for "Loom is down" copy: an auth refusal is not downtime,
+    so the empty states name it instead of saying the server is offline. */
+function loomDownClause(): string {
+  return loomAuthRefused ? "Loom is not authorized" : "The Loom server is offline";
+}
+
+function setLoomReachable(reachable: boolean, detail?: string) {
   const changed = loomStatusKnown && loomReachable !== reachable;
   const firstProbe = !loomStatusKnown;
   loomReachable = reachable;
   loomStatusKnown = true;
+  // Only a detail that names the auth failure sets the flag: a bare
+  // setLoomReachable(false) is a connection failure, not a refusal.
+  loomAuthRefused = !reachable && detail !== undefined && isLoomAuthError(detail);
   if (reachable) {
     loomReconnecting = false;
   } else if (loomStatusKnown && !reachable) {
@@ -612,11 +751,38 @@ async function refreshIntents(): Promise<void> {
   if (!intentEditor) renderIntentHeader();
 }
 
+/** Rebuild the intent area. Inside Work, the goal row and the Overview
+    head actions depend on the same state, so the detail re-renders too. */
 function renderIntentHeader() {
+  if (document.getElementById("intent-header")?.closest("#work-detail")) {
+    renderWorkDetail(true);
+    return;
+  }
+  fillIntentHeader(true);
+}
+
+function currentIntentRelation(): IntentRelation {
+  const work = workItems.find((w) => w.id === selectedWorkId) ?? null;
+  return intentRelation(work, activeIntentId, intents.map((i) => i.id));
+}
+
+let intentHeaderEditorKey: string | null = null;
+
+/** Fill #intent-header for the current work/intent relation. Unless
+    `force`, an open editor is left untouched so its typing survives
+    unrelated Work re-renders. */
+function fillIntentHeader(force: boolean) {
   withFocusRestore(() => {
     const header = document.querySelector<HTMLElement>("#intent-header");
     if (!header) return;
+    const key = intentEditor
+      ? `${intentEditor.mode}:${intentEditor.mode === "edit" ? intentEditor.id : ""}`
+      : null;
+    if (!force && key !== null && key === intentHeaderEditorKey && header.firstChild) return;
+    intentHeaderEditorKey = key;
     header.innerHTML = "";
+    const relation = currentIntentRelation();
+    header.dataset.relation = intentEditor ? "editing" : relation;
     if (intentsLoadError) {
       const err = document.createElement("p");
       err.className = "field-error";
@@ -633,11 +799,39 @@ function renderIntentHeader() {
     }
     const active = activeIntent();
     if (!active) {
-      header.append(buildIntentChooser());
+      header.append(buildIntentChooser(relation));
       return;
     }
-    header.append(buildIntentSummary(active));
+    header.append(buildIntentSummary(active, relation));
   });
+}
+
+/** Switch, Edit and New intent as one compact group. Selected work shows
+    it in the Overview head; with no work selected it sits in the card. */
+function buildIntentActions(): HTMLElement {
+  const actions = document.createElement("div");
+  actions.className = "intent-actions";
+  if (intentEditor || intents.length === 0) return actions;
+  actions.append(buildIntentSwitchSelect());
+  const active = activeIntent();
+  if (active) {
+    const edit = document.createElement("button");
+    edit.type = "button";
+    edit.className = "btn";
+    edit.textContent = "Edit";
+    edit.title = `Edit the active intent: ${active.statement}`;
+    edit.setAttribute("aria-label", "Edit active intent");
+    edit.addEventListener("click", () => {
+      intentEditor = { mode: "edit", id: active.id };
+      renderIntentHeader();
+      document
+        .querySelector<HTMLInputElement>("#intent-header .intent-statement-input")
+        ?.focus();
+    });
+    actions.append(edit);
+  }
+  actions.append(newIntentButton());
+  return actions;
 }
 
 /** No intents at all: one line invites creating one. */
@@ -695,23 +889,26 @@ function buildIntentEmptyState(): HTMLElement {
 }
 
 /** Intents exist but none is active: choose one. */
-function buildIntentChooser(): HTMLElement {
+function buildIntentChooser(relation: IntentRelation): HTMLElement {
   const root = document.createElement("div");
   root.className = "intent-summary";
   const label = document.createElement("p");
   label.className = "intent-label";
-  label.textContent = "Intent";
+  label.textContent = "Active intent";
   const text = document.createElement("p");
   text.className = "intent-why";
-  text.textContent = "No active intent. Choose one to work on.";
-  const actions = document.createElement("div");
-  actions.className = "intent-actions";
-  actions.append(buildIntentSwitchSelect(), newIntentButton());
-  root.append(label, text, actions);
+  text.textContent =
+    relation === "no-work"
+      ? "No active intent. Choose one to work on."
+      : "No active intent. Choose one with Switch intent above.";
+  root.append(label, text);
+  if (relation === "no-work") root.append(buildIntentActions());
   return root;
 }
 
-/** Dropdown of all intents; picking one makes it the active intent. */
+/** Dropdown of all intents; picking one makes it the active intent. The
+    active one is marked rather than shown as the value, so the closed
+    control does not repeat the intent statement shown beside it. */
 function buildIntentSwitchSelect(): HTMLSelectElement {
   const select = document.createElement("select");
   select.className = "autonomy-select";
@@ -719,12 +916,14 @@ function buildIntentSwitchSelect(): HTMLSelectElement {
   const placeholder = document.createElement("option");
   placeholder.value = "";
   placeholder.textContent = "Switch intent…";
+  placeholder.selected = true;
   select.append(placeholder);
   for (const intent of intents) {
     const opt = document.createElement("option");
     opt.value = intent.id;
-    opt.textContent = intent.statement;
-    if (intent.id === activeIntentId) opt.selected = true;
+    const isActive = intent.id === activeIntentId;
+    opt.textContent = isActive ? `${intent.statement} (active)` : intent.statement;
+    opt.disabled = isActive;
     select.append(opt);
   }
   select.addEventListener("change", async () => {
@@ -758,21 +957,25 @@ function newIntentButton(): HTMLButtonElement {
   return btn;
 }
 
-/** The active intent: statement, version badge, acceptance checklist,
-    autonomy label, status. */
-function buildIntentSummary(intent: Intent): HTMLElement {
+/** The active intent: version, intent autonomy, status and acceptance
+    progress. When it is the selected work's own goal, the goal row above
+    already names it, so the statement and card treatment are dropped. */
+function buildIntentSummary(intent: Intent, relation: IntentRelation): HTMLElement {
+  const matched = relation === "matched";
   const root = document.createElement("div");
-  root.className = "intent-summary";
+  root.className = "intent-summary" + (matched ? " is-matched" : "");
 
-  const label = document.createElement("p");
-  label.className = "intent-label";
-  label.textContent = "Intent";
-  root.append(label);
+  if (!matched) {
+    const label = document.createElement("p");
+    label.className = "intent-label";
+    label.textContent = activeIntentHeading(relation);
+    root.append(label);
 
-  const statement = document.createElement("p");
-  statement.className = "intent-statement";
-  statement.textContent = intent.statement;
-  root.append(statement);
+    const statement = document.createElement("p");
+    statement.className = "intent-statement";
+    statement.textContent = intent.statement;
+    root.append(statement);
+  }
 
   if (intent.why) {
     const why = document.createElement("p");
@@ -783,51 +986,40 @@ function buildIntentSummary(intent: Intent): HTMLElement {
 
   const badges = document.createElement("div");
   badges.className = "intent-badges";
+  badges.setAttribute("aria-label", "Active intent details");
   const version = document.createElement("span");
   version.className = "intent-badge";
   version.textContent = `v${intent.version}`;
   version.title = "Version. Editing the statement, why, or autonomy creates a new version.";
+  // Intent autonomy is the intent's own setting, separate from the
+  // work's Planning preference in the header, so it is labelled as such.
   const autonomy = document.createElement("span");
   autonomy.className = "intent-badge";
-  autonomy.textContent = autonomyLabel(intent.autonomy);
+  autonomy.textContent = `Intent autonomy ${autonomyLabel(intent.autonomy)}`;
+  autonomy.title = "The intent's autonomy level. Change it with Edit.";
   const status = document.createElement("span");
   status.className = "intent-badge" + (intent.status === "done" ? " done" : "");
-  status.textContent = intent.status === "done" ? "Done" : "Active";
+  status.textContent = intent.status === "done" ? "Status: Done" : "Status: Active";
+  status.title = "Intent status";
   badges.append(version, autonomy, status);
-  root.append(badges);
 
-  // Acceptance criteria are managed in the editor; the catalogue header
-  // shows only their progress so the work list keeps the room.
+  // Acceptance criteria are managed in the editor; the summary shows only
+  // their progress.
   const criteria = intent.acceptance ?? [];
-  if (criteria.length > 0) {
-    const done = criteria.filter((c) => c.done).length;
-    const progress = document.createElement("p");
-    progress.className = "intent-progress";
-    progress.textContent = `${done} of ${criteria.length} acceptance criteria met`;
-    root.append(progress);
+  const progress = document.createElement(matched ? "span" : "p");
+  progress.className = "intent-progress";
+  progress.textContent =
+    criteria.length > 0
+      ? `${criteria.filter((c) => c.done).length} of ${criteria.length} acceptance criteria met`
+      : "No acceptance criteria yet.";
+  if (matched) {
+    badges.append(progress);
+    root.append(badges);
   } else {
-    const none = document.createElement("p");
-    none.className = "intent-progress";
-    none.textContent = "No acceptance criteria yet.";
-    root.append(none);
+    root.append(badges, progress);
   }
 
-  const actions = document.createElement("div");
-  actions.className = "intent-actions";
-  actions.append(buildIntentSwitchSelect());
-  const edit = document.createElement("button");
-  edit.type = "button";
-  edit.className = "btn";
-  edit.textContent = "Edit";
-  edit.addEventListener("click", () => {
-    intentEditor = { mode: "edit", id: intent.id };
-    renderIntentHeader();
-    document
-      .querySelector<HTMLInputElement>("#intent-header .intent-statement-input")
-      ?.focus();
-  });
-  actions.append(edit, newIntentButton());
-  root.append(actions);
+  if (relation === "no-work") root.append(buildIntentActions());
   return root;
 }
 
@@ -1422,12 +1614,14 @@ function buildWorkSummary(item: WorkItem): HTMLElement {
   title.className = "ws-title";
   title.textContent = item.title;
   top.append(dot, title);
-  root.append(top);
 
   const meta = document.createElement("p");
   meta.className = "ws-meta";
   meta.textContent = metaLabel(item);
-  root.append(meta);
+  const main = document.createElement("div");
+  main.className = "ws-main";
+  main.append(top, meta);
+  root.append(main);
 
   const controls = document.createElement("div");
   controls.className = "ws-controls";
@@ -1436,12 +1630,12 @@ function buildWorkSummary(item: WorkItem): HTMLElement {
   planning.className = "ws-planning";
   const planningLabel = document.createElement("span");
   planningLabel.className = "ctl-label";
-  planningLabel.textContent = "Planning mode:";
+  planningLabel.textContent = "Planning";
   const select = document.createElement("select");
   select.className = "autonomy-select";
   select.setAttribute("aria-label", "Planning mode");
   select.title =
-    "A local planning preference. It does not start, pause, or change how an agent behaves.";
+    "Planning mode — a local preference saved on this device. It does not start, pause, or change how an agent behaves.";
   for (const level of Object.keys(AUTONOMY_LEVELS) as IntentAutonomy[]) {
     const entry = AUTONOMY_LEVELS[level];
     const opt = document.createElement("option");
@@ -1534,12 +1728,6 @@ function buildWorkSummary(item: WorkItem): HTMLElement {
   controls.append(stateBtn, error);
   root.append(controls);
 
-  const note = document.createElement("p");
-  note.className = "ws-note";
-  note.textContent =
-    "Local planning only. These settings are saved on this device; they do not pause a running agent or change how agents behave.";
-  root.append(note);
-
   return root;
 }
 
@@ -1549,10 +1737,12 @@ function buildWorkSummary(item: WorkItem): HTMLElement {
 // criteria, artifacts, evidence. The catalogue lives only on the left.
 // ---------------------------------------------------------------------------
 
-function renderWorkDetail() {
+function renderWorkDetail(rebuildIntent = false) {
   withFocusRestore(() => {
     const wrap = document.querySelector<HTMLElement>("#work-detail");
     if (!wrap) return;
+    parkIntentHeader();
+    fillIntentHeader(rebuildIntent);
     wrap.innerHTML = "";
     const item = workItems.find((w) => w.id === selectedWorkId);
     $("#objective-btn").hidden = !item;
@@ -1566,7 +1756,7 @@ function renderWorkDetail() {
       text.textContent =
         "No work yet. Enter a title above to create your first piece of work.";
       empty.append(text);
-      wrap.append(empty);
+      wrap.append(empty, unparkIntentHeader());
       return;
     }
 
@@ -1574,29 +1764,14 @@ function renderWorkDetail() {
       const empty = document.createElement("div");
       empty.className = "wd-empty";
       const text = document.createElement("p");
-      text.textContent = isLeftDrawer()
-        ? "No work selected. Open Work to choose an item from the catalogue."
-        : "No work selected. Choose an item from the work catalogue on the left.";
+      text.textContent = "No work selected. Choose an item from the work catalogue.";
       empty.append(text);
-      wrap.append(empty);
+      wrap.append(empty, unparkIntentHeader());
       return;
     }
 
     wrap.append(buildWorkSummary(item));
-    wrap.append(buildSuccessCriteria(item));
-    wrap.append(buildArtifactsSection(item));
-    wrap.append(buildEvidenceSection(item.id));
-    wrap.append(buildLoomBoardsSection());
-
-    // Real Loom workflows stay available, but in a collapsed supporting
-    // section so they never crowd the selected work.
-    const supporting = document.createElement("details");
-    supporting.className = "supporting";
-    const summary = document.createElement("summary");
-    summary.textContent = "Workflows and recent runs";
-    supporting.append(summary);
-    supporting.append(buildWorkflowsSection());
-    wrap.append(supporting);
+    wrap.append(buildWorkTabs(item));
 
     const sub = document.getElementById("work-mode-sub");
     if (sub) {
@@ -1606,27 +1781,182 @@ function renderWorkDetail() {
   });
 }
 
+// ---- Work sections as tabs: one panel at a time instead of one long feed ----
+
+// The single intent area (#intent-header) sits with the goal instead of
+// as a separate catalogue block. The node is moved, never rebuilt, so an
+// open editor keeps its unsaved typing across detail re-renders.
+function parkIntentHeader() {
+  const header = document.getElementById("intent-header");
+  const home = document.getElementById("intent-home");
+  if (header && home && header.parentElement !== home) home.append(header);
+}
+
+function unparkIntentHeader(): DocumentFragment {
+  const frag = document.createDocumentFragment();
+  const header = document.getElementById("intent-header");
+  if (header) frag.append(header);
+  return frag;
+}
+
+type WorkTab = "overview" | "artifacts" | "evidence" | "tasks" | "workflows" | "schedules";
+const WORK_TABS: { id: WorkTab; label: string }[] = [
+  { id: "overview", label: "Overview" },
+  { id: "artifacts", label: "Artifacts" },
+  { id: "evidence", label: "Evidence" },
+  { id: "tasks", label: "Tasks" },
+  { id: "workflows", label: "Workflows" },
+  { id: "schedules", label: "Schedules" },
+];
+let workTab: WorkTab = "overview";
+
+function workTabCount(tab: WorkTab, item: WorkItem): number {
+  if (tab === "artifacts") {
+    const ids = new Set(workArtifacts.map((a) => a.id));
+    for (const id of item.artifact_ids ?? []) if (artifacts.some((a) => a.id === id)) ids.add(id);
+    return ids.size;
+  }
+  if (tab === "tasks") return loomBoardTasks.length;
+  if (tab === "workflows") return workflows.length;
+  if (tab === "schedules") return workflowSchedules.length;
+  return 0;
+}
+
+function buildWorkTabs(item: WorkItem): DocumentFragment {
+  const frag = document.createDocumentFragment();
+  const bar = document.createElement("div");
+  bar.className = "work-tabs";
+  const list = document.createElement("div");
+  list.className = "work-tablist";
+  list.setAttribute("role", "tablist");
+  list.setAttribute("aria-label", "Work sections");
+  const buttons: HTMLButtonElement[] = [];
+  for (const { id, label } of WORK_TABS) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "work-tab";
+    btn.id = `work-tab-${id}`;
+    btn.dataset.tab = id;
+    btn.setAttribute("role", "tab");
+    btn.setAttribute("aria-controls", "work-tab-panel");
+    const selected = workTab === id;
+    btn.setAttribute("aria-selected", String(selected));
+    btn.tabIndex = selected ? 0 : -1;
+    btn.textContent = label;
+    const count = workTabCount(id, item);
+    if (count > 0) {
+      const badge = document.createElement("span");
+      badge.className = "work-tab-count";
+      badge.textContent = String(count);
+      btn.append(badge);
+    }
+    btn.addEventListener("click", () => {
+      if (workTab === id) return;
+      workTab = id;
+      renderWorkDetail();
+    });
+    buttons.push(btn);
+    list.append(btn);
+    // Re-rendering resets the strip's scroll; keep the active tab visible at narrow widths.
+    if (selected && id !== WORK_TABS[0].id) {
+      requestAnimationFrame(() => btn.scrollIntoView({ block: "nearest", inline: "nearest" }));
+    }
+  }
+  list.addEventListener("keydown", (e) => {
+    const i = buttons.indexOf(document.activeElement as HTMLButtonElement);
+    if (i < 0) return;
+    let next = -1;
+    if (e.key === "ArrowRight") next = (i + 1) % buttons.length;
+    else if (e.key === "ArrowLeft") next = (i - 1 + buttons.length) % buttons.length;
+    else if (e.key === "Home") next = 0;
+    else if (e.key === "End") next = buttons.length - 1;
+    if (next < 0) return;
+    e.preventDefault();
+    buttons[next].click();
+    document.getElementById(buttons[next].id)?.focus();
+  });
+  // Experiments are their own view; this is navigation, not a tab.
+  const experiments = document.createElement("button");
+  experiments.type = "button";
+  experiments.className = "work-tab work-tab-link";
+  experiments.textContent = "Experiments ↗";
+  experiments.title = "Open the Experiments view";
+  experiments.addEventListener("click", () => setMode("experiment"));
+  bar.append(list, experiments);
+  frag.append(bar);
+
+  const panel = document.createElement("div");
+  panel.className = "work-tab-panel";
+  panel.id = "work-tab-panel";
+  panel.setAttribute("role", "tabpanel");
+  panel.setAttribute("aria-labelledby", `work-tab-${workTab}`);
+  if (workTab === "overview") {
+    const goal = buildSuccessCriteria(item);
+    const intentArea = unparkIntentHeader();
+    const anchor = goal.querySelector(".ws-intent") ?? goal.querySelector(".wd-section-head");
+    if (anchor) anchor.after(intentArea);
+    else goal.append(intentArea);
+    panel.append(goal);
+  } else if (workTab === "artifacts") {
+    panel.append(buildArtifactsSection(item));
+  } else if (workTab === "evidence") {
+    panel.append(buildEvidenceSection(item.id));
+  } else if (workTab === "tasks") {
+    panel.append(buildLoomBoardsSection());
+  } else if (workTab === "workflows") {
+    panel.append(buildWorkflowsSection());
+  } else {
+    panel.append(buildSchedulesSection());
+  }
+  frag.append(panel);
+  return frag;
+}
+
 // ---- Success criteria and goal (editable, local) ----
 
 function buildSuccessCriteria(item: WorkItem): HTMLElement {
   const section = document.createElement("section");
   section.className = "wd-section";
   section.setAttribute("aria-label", "Goal and success criteria");
+  // One compact intent action group sits beside the heading; the goal row
+  // and the intent area below say which intent each value belongs to.
+  const head = document.createElement("div");
+  head.className = "wd-section-head";
   const h = document.createElement("h4");
   h.textContent = "Goal and success criteria";
-  section.append(h);
+  const intentActions = buildIntentActions();
+  intentActions.classList.add("intent-head-actions");
+  intentActions.setAttribute("aria-label", "Intent actions");
+  head.append(h, intentActions);
+  section.append(head);
 
-  // The goal is the work's intent. Clicking it makes that intent active;
-  // the catalogue header updates to the same state.
+  // The goal is the work's linked intent, identified by ID only. It can
+  // differ from the globally active intent; clicking a non-active goal
+  // makes it active.
+  const relation = currentIntentRelation();
   const intent = item.intent_id
     ? intents.find((i) => i.id === item.intent_id)
     : undefined;
-  if (intent) {
+  if (intent && relation === "matched") {
     const goalRow = document.createElement("div");
     goalRow.className = "ws-intent";
     const intentLabel = document.createElement("span");
     intentLabel.className = "ws-intent-label";
     intentLabel.textContent = "Goal:";
+    const text = document.createElement("span");
+    text.className = "ws-intent-text";
+    text.textContent = intent.statement;
+    const tag = document.createElement("span");
+    tag.className = "ws-intent-tag";
+    tag.textContent = "active intent";
+    goalRow.append(intentLabel, text, tag);
+    section.append(goalRow);
+  } else if (intent) {
+    const goalRow = document.createElement("div");
+    goalRow.className = "ws-intent";
+    const intentLabel = document.createElement("span");
+    intentLabel.className = "ws-intent-label";
+    intentLabel.textContent = "Goal (linked intent):";
     const intentBtn = document.createElement("button");
     intentBtn.type = "button";
     intentBtn.className = "ws-intent-link";
@@ -1646,8 +1976,14 @@ function buildSuccessCriteria(item: WorkItem): HTMLElement {
     });
     goalRow.append(intentLabel, intentBtn);
     section.append(goalRow);
+  } else if (relation === "goal-missing") {
+    const missing = emptyP("This work's linked goal intent was not found. It may have been deleted.");
+    missing.classList.add("ws-intent");
+    section.append(missing);
   } else {
-    section.append(emptyP("No intent is linked to this work, so it has no stated goal."));
+    const none = emptyP("No intent is linked to this work, so it has no stated goal.");
+    none.classList.add("ws-intent");
+    section.append(none);
   }
 
   const error = document.createElement("span");
@@ -1777,7 +2113,7 @@ function buildWorkflowsSection(): HTMLElement {
     return section;
   }
   if (!loomReachable) {
-    section.append(emptyP("The Loom server is offline. Workflows are not available."));
+    section.append(emptyP(`${loomDownClause()}. Workflows are not available.`));
     return section;
   }
   if (workflows.length === 0) {
@@ -1894,24 +2230,32 @@ function buildWorkflowsSection(): HTMLElement {
     }
   }
 
-  // Workflow schedules (§13): HTTP-bound, so no transport decision is
-  // needed. Listed beside the workflows they run.
+  return section;
+}
+
+// Workflow schedules (§13): HTTP-bound, so no transport decision is needed.
+function buildSchedulesSection(): HTMLElement {
+  const section = document.createElement("section");
+  section.className = "wd-section";
+  const policy =
+    "Schedules run on the Loom server: creating or enabling one requires non-Manual autonomy, while inspecting, disabling and deleting stay available. An already-running server schedule is not controlled by the local dial.";
   const schedHead = document.createElement("div");
   schedHead.className = "wd-section-head";
   const schedH = document.createElement("h4");
   schedH.textContent = "Schedules";
   const schedNew = document.createElement("button");
   schedNew.type = "button";
-  schedNew.className = "btn ghost";
+  schedNew.className = "btn";
   schedNew.textContent = "New schedule";
+  schedNew.title = policy;
   schedNew.addEventListener("click", openScheduleDialog);
   schedHead.append(schedH, schedNew);
-  const schedNote = document.createElement("p");
-  schedNote.className = "wd-sub-label";
-  schedNote.textContent =
-    "Schedules run on the Loom server: creating or enabling one requires non-Manual autonomy, while inspecting, disabling and deleting stay available. An already-running server schedule is not controlled by the local dial.";
-  schedHead.append(schedNote);
   section.append(schedHead);
+  const schedNote = document.createElement("p");
+  schedNote.className = "wd-sub-label wd-hint";
+  schedNote.textContent = "Runs on the Loom server; needs non-Manual autonomy to create or enable.";
+  schedNote.title = policy;
+  section.append(schedNote);
   const schedList = document.createElement("div");
   schedList.id = "schedules-list";
   section.append(schedList);
@@ -2058,6 +2402,11 @@ function finishWorkflowRun(
       renderWorkDetail();
       setSphereState("error");
       if (isLoomConnectionError(new Error(error))) setLoomReachable(false);
+      // Inline auth test (not isLoomAuthError): finishWorkflowRun is
+      // sliced out and run standalone in stream-consumers.test.ts, where
+      // only isLoomConnectionError is whitelisted — keep the literal in
+      // sync with isLoomAuthError above.
+      if (/HTTP 40[13]|authentication required|unauthenticated|unauthorized/i.test(error)) setLoomReachable(false, error);
     }
   })();
 }
@@ -2148,10 +2497,15 @@ async function runWorkflowUnary(name: string, token: number, owner: ExecutionOwn
     await refreshExecutionsList();
     runningWorkflow = null;
     cancelWorkflow = false;
-    workflowError = `Workflow “${name}” failed: ${err instanceof Error ? err.message : String(err)}`;
+    const errMsg = err instanceof Error ? err.message : String(err);
+    workflowError = `Workflow “${name}” failed: ${errMsg}`;
     renderWorkDetail();
     setSphereState("error");
     if (isLoomConnectionError(err)) setLoomReachable(false);
+    // Inline auth test (not isLoomAuthError): runWorkflowUnary is sliced
+    // out and run standalone in execution-ownership.test.ts — keep the
+    // literal in sync with isLoomAuthError above.
+    if (/HTTP 40[13]|authentication required|unauthenticated|unauthorized/i.test(errMsg)) setLoomReachable(false, errMsg);
   }
 }
 
@@ -2693,17 +3047,42 @@ function buildLoomBoardsSection(): HTMLElement {
   preview.textContent = "Preview migration";
   preview.addEventListener("click", () => { void showMigrationPreview(); });
   actions.append(newBoard, newTask, preview, refresh);
+  h.title = "Tasks live in Loom; local work migrates to Loom in full (decided) — every move is explicit, never silent.";
   head.append(h, actions);
   section.append(head);
 
+  // Loading boards failed: one short, actionable notice instead of a
+  // board picker and six empty lanes. The full error stays inspectable.
+  if (taskBoardError && loomBoards.length === 0) {
+    const missing = /404|not found/i.test(taskBoardError);
+    const notice = document.createElement("div");
+    notice.className = "wd-notice";
+    notice.setAttribute("role", "status");
+    const text = document.createElement("div");
+    text.className = "wd-notice-text";
+    text.append(Object.assign(document.createElement("strong"), {
+      textContent: missing ? "This Loom server doesn't serve task boards yet" : "Task boards are unavailable",
+    }));
+    const detail = document.createElement("span");
+    detail.textContent = missing
+      ? "Update Loom to a build with the task gateway (commit 8082078 or newer)."
+      : taskBoardError;
+    detail.title = taskBoardError;
+    text.append(detail);
+    const retry = document.createElement("button");
+    retry.type = "button";
+    retry.className = "btn ghost small";
+    retry.textContent = "Retry";
+    retry.addEventListener("click", () => { void refreshLoomBoards(); });
+    notice.append(text, retry);
+    section.append(notice);
+    return section;
+  }
   if (taskBoardError) {
-    const hint = /404|not found/i.test(taskBoardError)
-      ? " Loom's task service is not served over HTTP by this server build (needs the gateway registration from commit 8082078 or newer)."
-      : "";
-    section.append(Object.assign(document.createElement("p"), { className: "field-error", textContent: `Boards unavailable: ${taskBoardError}.${hint}` }));
+    section.append(Object.assign(document.createElement("p"), { className: "field-error inline-error", textContent: taskBoardError }));
   }
 
-  if (loomBoards.length === 0 && !taskBoardError) {
+  if (loomBoards.length === 0) {
     section.append(Object.assign(document.createElement("p"), { className: "empty", textContent: "No Loom boards yet. Create one to plan work with dependencies." }));
     return section;
   }
@@ -2734,25 +3113,20 @@ function buildLoomBoardsSection(): HTMLElement {
     (byLane.get(lane) ?? byLane.set(lane, []).get(lane)!).push(t);
   }
   for (const lane of TASK_LANES) {
+    const tasks = byLane.get(lane) ?? [];
     const col = document.createElement("div");
     col.className = "kanban-col";
+    if (tasks.length === 0) col.classList.add("empty-lane");
     const colHead = document.createElement("h5");
-    colHead.textContent = lane.replace("_", " ");
+    colHead.append(document.createTextNode(lane.replace("_", " ")));
+    colHead.append(Object.assign(document.createElement("span"), { className: "kanban-count", textContent: String(tasks.length) }));
     col.append(colHead);
-    const tasks = byLane.get(lane) ?? [];
-    if (tasks.length === 0) {
-      col.append(Object.assign(document.createElement("p"), { className: "empty", textContent: "—" }));
-    }
     for (const t of tasks) {
       col.append(taskCard(t));
     }
     board.append(col);
   }
   section.append(board);
-  const src = document.createElement("p");
-  src.className = "wd-sub-label";
-  src.textContent = "Tasks live in Loom; local work migrates to Loom in full (decided) — every move is explicit, never silent.";
-  section.append(src);
   return section;
 }
 
@@ -2930,7 +3304,7 @@ function buildArtifactsSection(item: WorkItem): HTMLElement {  const section = d
     return section;
   }
   if (!loomReachable) {
-    section.append(emptyP("The Loom server is offline. Artifacts are not available."));
+    section.append(emptyP(`${loomDownClause()}. Artifacts are not available.`));
     return section;
   }
 
@@ -3188,12 +3562,24 @@ function renderInspectorContext() {
   renderAttention(attentionItems);
   renderInspectorSessionDetail();
   renderInspectorAgentDetail();
-  renderInspectorTools();
   renderInspectorModels();
   renderInspectorProviders();
   renderInspectorArtifactStats();
   renderInspectorServerConfig();
   renderInspectorStorageStatus();
+  renderInspectorEmpty();
+}
+
+/** One honest line when no inspector section has anything to show, so an
+    explicit Context request never opens a blank pane. */
+function renderInspectorEmpty() {
+  const empty = document.getElementById("inspector-empty");
+  const pane = document.getElementById("inspector-context");
+  if (!empty || !pane) return;
+  const anyShown = [...pane.querySelectorAll<HTMLElement>(".attention-panel, .inspector-section")].some((s) => !s.hidden);
+  empty.hidden = anyShown;
+  if (anyShown) return;
+  empty.textContent = inspectorEmptyText(loomStatusKnown, loomReachable);
 }
 
 function renderInspectorSessionDetail() {
@@ -3210,6 +3596,15 @@ function renderInspectorSessionDetail() {
   h.textContent = `Session: ${sessionDetail.name || sessionDetail.id}`;
   section.append(h);
   section.append(renderSessionDetail());
+  // Session-scoped, so it lives with the session — not with tool selection,
+  // which configures new agents in Agents → Create agent.
+  const permission = document.createElement("button");
+  permission.type = "button";
+  permission.className = "btn ghost small inspector-permission";
+  permission.textContent = "Request tool permission…";
+  permission.title = "Ask Loom to hold a tool behind a human decision for this session. It doesn't change the agent's tools.";
+  permission.addEventListener("click", () => { void openToolPermissionDialog(); });
+  section.append(permission);
 }
 
 function renderInspectorAgentDetail() {
@@ -3228,57 +3623,40 @@ function renderInspectorAgentDetail() {
   section.append(renderAgentDetail());
 }
 
-function renderInspectorTools() {
-  const section = document.getElementById("inspector-tools");
-  const content = document.getElementById("inspector-tools-content");
-  if (!section || !content) return;
-  if (tools.length === 0) {
-    section.hidden = true;
-    return;
-  }
-  section.hidden = false;
-  content.innerHTML = "";
-  const ul = document.createElement("ul");
-  ul.className = "tool-list";
-  for (const t of tools) {
-    const li = document.createElement("li");
-    li.className = "flat-row";
-    const name = document.createElement("strong");
-    name.textContent = t.name;
-    const cat = document.createElement("span");
-    cat.className = "tool-category";
-    cat.textContent = t.category || "(uncategorized)";
-    const desc = document.createElement("p");
-    desc.className = "tool-desc";
-    desc.textContent = t.description || "(no description)";
-    // The bridged permission request (issue 012): ask Loom to hold the
-    // tool behind a human decision for a session.
-    const perm = document.createElement("button");
-    perm.type = "button";
-    perm.className = "btn ghost small";
-    perm.textContent = "Request permission…";
-    perm.addEventListener("click", () => openToolPermissionDialog(t));
-    li.append(name, cat, desc, perm);
-    ul.append(li);
-  }
-  content.append(ul);
-}
-
-function openToolPermissionDialog(tool: { name: string; description?: string }) {
+// Registered tools are browsed and chosen in Agents → Create agent → Tools.
+// This dialog is the separate, session-scoped permission request (issue 012):
+// it asks Loom to hold one tool behind a human decision for a running
+// session and never changes an agent's tools.
+async function openToolPermissionDialog() {
   const dialog = $("#permission-dialog") as HTMLDialogElement;
   ($("#permission-session") as HTMLInputElement).value = selectedSessionId ?? "";
   ($("#permission-args") as HTMLTextAreaElement).value = "";
   ($("#permission-risk") as HTMLSelectElement).value = "low";
   ($("#permission-error") as HTMLElement).hidden = true;
-  ($("#permission-tool-name") as HTMLElement).textContent = tool.name;
+  const select = $("#permission-tool") as HTMLSelectElement;
+  const note = $("#permission-tool-note") as HTMLElement;
+  const fill = () => {
+    const previous = select.value;
+    select.replaceChildren(new Option("Choose a tool…", ""));
+    for (const t of tools) {
+      const option = new Option(t.name, t.name);
+      if (t.description) option.title = t.description;
+      select.append(option);
+    }
+    if (tools.some((t) => t.name === previous)) select.value = previous;
+    note.textContent = tools.length ? "" : loomReachable ? "Loom listed no tools." : `${loomDownClause()} — tools can't be listed.`;
+  };
+  fill();
   dialog.showModal();
+  await refreshTools();
+  if (dialog.open) fill();
 }
 
 async function submitToolPermission() {
   const sessionId = ($("#permission-session") as HTMLInputElement).value.trim();
   const argsJson = ($("#permission-args") as HTMLTextAreaElement).value.trim();
   const riskLevel = ($("#permission-risk") as HTMLSelectElement).value;
-  const toolName = ($("#permission-tool-name") as HTMLElement).textContent ?? "";
+  const toolName = ($("#permission-tool") as HTMLSelectElement).value;
   const err = $("#permission-error") as HTMLElement;
   if (!sessionId || !toolName) {
     err.textContent = "A session and a tool are required.";
@@ -3300,7 +3678,7 @@ function renderInspectorModels() {
   const section = document.getElementById("inspector-models");
   const content = document.getElementById("inspector-models-content");
   if (!section || !content) return;
-  if (models.length === 0) {
+  if (!showModelCatalog(sessionDetail !== null, models.length)) {
     section.hidden = true;
     return;
   }
@@ -3455,6 +3833,7 @@ function renderInspectorStorageStatus() {
 }
 
 function renderAttention(items: AttentionItem[]) {
+  $("#attention-panel").hidden = items.length === 0;
   const list = $("#attention-list");
   list.innerHTML = "";
   $("#att-count").textContent = String(items.length);
@@ -3462,23 +3841,22 @@ function renderAttention(items: AttentionItem[]) {
   if (contextTab) {
     contextTab.title =
       items.length === 0
-        ? "Collaboration and attention"
+        ? "Attention and server details"
         : `${items.length} item${items.length === 1 ? "" : "s"} need attention`;
     contextTab.classList.toggle("has-attention", items.length > 0);
   }
   $("#chat-toggle").classList.toggle("has-attention", items.length > 0);
+  const chatContext = document.getElementById("chat-context");
+  if (chatContext) {
+    chatContext.classList.toggle("has-attention", items.length > 0);
+    chatContext.title =
+      items.length === 0
+        ? "Session, agent and server details. Close or Esc comes back here."
+        : `${items.length} item${items.length === 1 ? "" : "s"} need attention. Close or Esc comes back here.`;
+  }
   const dot = $(".att-dot");
   if (dot) dot.classList.toggle("live", items.length > 0);
 
-  if (items.length === 0) {
-    const li = document.createElement("li");
-    const span = document.createElement("span");
-    span.className = "step-label attention-empty";
-    span.textContent = "Nothing needs a decision.";
-    li.append(span);
-    list.append(li);
-    return;
-  }
   for (const item of items) {
     const li = document.createElement("li");
     const row = document.createElement("button");
@@ -3743,6 +4121,7 @@ async function refreshAttention() {
     attentionItems = [];
   }
   renderAttention(attentionItems);
+  renderInspectorEmpty();
   renderStatusPill();
 }
 
@@ -3814,7 +4193,7 @@ function resetRightColWidth() {
     the conversation tab is open in the desktop column and no manual width is
     set; returns true when it actually expanded. */
 function expandChatOnReply(): boolean {
-  if (rightTab !== "conversation" || !rightOpen || isRightDrawer()) return false;
+  if (mode === "spatial" || rightTab !== "conversation" || !rightOpen || isRightDrawer()) return false;
   if (rightColWidth !== null) return false;
   rightColWidth = rightColExpanded();
   applyRightColWidth();
@@ -3822,11 +4201,12 @@ function expandChatOnReply(): boolean {
 }
 
 function isRightDrawer(): boolean {
-  return !window.matchMedia(mode === "spatial" ? "(min-width: 1100px)" : "(min-width: 1440px)").matches;
+  return mode !== "spatial" && !(mode === "knowledge" && rightTab === "trace") && !window.matchMedia("(min-width: 1440px)").matches;
 }
 
 function isLeftDrawer(): boolean {
-  return !window.matchMedia("(min-width: 1100px)").matches;
+  // Work shows the catalogue inline in its own view, so it never needs a drawer.
+  return mode !== "spatial" && mode !== "work" && !window.matchMedia("(min-width: 1100px)").matches;
 }
 
 
@@ -3838,23 +4218,57 @@ function updateScrim() {
 }
 
 function applyRightPane() {
+  document.body.classList.toggle("trace-inspector-open", mode === "knowledge" && rightTab === "trace" && rightOpen);
   document.body.classList.toggle("right-open", rightOpen && isRightDrawer());
   document.body.classList.toggle("right-hidden", !rightOpen);
   const contextPane = document.getElementById("inspector-context");
   const chatPane = document.getElementById("chat-panel");
-  if (contextPane) contextPane.hidden = rightTab !== "context";
-  if (chatPane) chatPane.hidden = rightTab !== "conversation";
+  const tracePane = document.getElementById("inspector-trace");
+  const spatial = mode === "spatial";
+  const destination = document.getElementById(spatial ? "spatial-chat-slot" : "right-col");
+  if (chatPane && destination && chatPane.parentElement !== destination) {
+    const focused = chatPane.contains(document.activeElement) ? document.activeElement as HTMLElement : null;
+    const log = document.getElementById("chat-log");
+    const scrollTop = log?.scrollTop;
+    destination.append(chatPane);
+    if (focused && rightOpen && rightTab === "conversation") focused.focus({ preventScroll: true });
+    if (log && scrollTop !== undefined) log.scrollTop = scrollTop;
+  }
+  // Overview keeps Attention ambient; an explicit Context request shows the
+  // whole inspector there (tabs, close, every available section).
+  const spatialContext = spatial && rightOpen && rightTab === "context";
+  document.body.classList.toggle("spatial-context", spatialContext);
+  if (contextPane) {
+    contextPane.hidden = !spatial && rightTab !== "context";
+    const tabbed = !spatial || spatialContext;
+    contextPane.setAttribute("role", tabbed ? "tabpanel" : "region");
+    contextPane.setAttribute("aria-label", "Attention and server details");
+    if (tabbed) contextPane.setAttribute("aria-labelledby", "tab-context");
+    else contextPane.removeAttribute("aria-labelledby");
+  }
+  if (chatPane) {
+    chatPane.hidden = spatial ? !rightOpen || rightTab !== "conversation" : rightTab !== "conversation";
+    chatPane.setAttribute("role", spatial ? "region" : "tabpanel");
+    if (spatial) chatPane.removeAttribute("aria-labelledby");
+    else chatPane.setAttribute("aria-labelledby", "tab-conversation");
+  }
+  if (tracePane) tracePane.hidden = mode !== "knowledge" || rightTab !== "trace";
 
   const contextTab = document.getElementById("tab-context");
   const chatTab = document.getElementById("tab-conversation");
+  const traceTab = document.getElementById("tab-trace");
+  if (traceTab) traceTab.hidden = mode !== "knowledge";
   contextTab?.classList.toggle("active", rightTab === "context");
   chatTab?.classList.toggle("active", rightTab === "conversation");
+  traceTab?.classList.toggle("active", rightTab === "trace");
   contextTab?.setAttribute("aria-selected", String(rightTab === "context"));
   chatTab?.setAttribute("aria-selected", String(rightTab === "conversation"));
+  traceTab?.setAttribute("aria-selected", String(rightTab === "trace"));
 
   const chatToggle = document.getElementById("chat-toggle");
   chatToggle?.classList.toggle("active", rightOpen && rightTab === "conversation");
-  chatToggle?.setAttribute("aria-expanded", String(rightOpen));
+  chatToggle?.setAttribute("aria-expanded", String(rightOpen && rightTab === "conversation"));
+  chatToggle?.setAttribute("aria-controls", mode === "spatial" ? "chat-panel" : "right-col");
   updateScrim();
 }
 
@@ -3865,39 +4279,68 @@ function openRight(tab: RightTab, opener?: HTMLElement) {
   // One contextual surface at a time: opening the right drawer closes the
   // work catalogue drawer rather than stacking two modal panes.
   if (document.body.classList.contains("left-open")) closeLeftDrawer(false);
-  if (opener && isRightDrawer()) lastFocus = opener;
+  contextFromChat = false;
+  if (opener && (mode === "spatial" || isRightDrawer())) lastFocus = opener;
   rightTab = tab;
   rightOpen = true;
   applyRightPane();
-  if (tab === "conversation" && rightOpen) {
-    loadChatForWork(selectedWorkId, selectedSessionId);
-  }
-  if (isRightDrawer()) {
+  if (isRightDrawer() || (mode === "spatial" && tab === "context")) {
     const target =
       tab === "conversation"
         ? ($("#chat-text") as HTMLInputElement)
-        : (($("#tab-context") as HTMLButtonElement) ?? null);
+        : ((document.getElementById(tab === "trace" ? "tab-trace" : "tab-context") as HTMLButtonElement) ?? null);
     target?.focus();
   }
 }
 
 function closeRight(returnFocus = true) {
+  if (contextFromChat && mode === "spatial" && rightOpen && rightTab === "context") {
+    returnToChatFromContext();
+    return;
+  }
+  contextFromChat = false;
   rightOpen = false;
   resetRightColWidth();
   applyRightPane();
-  if (returnFocus && isRightDrawer() && lastFocus) {
+  if (returnFocus && (mode === "spatial" || isRightDrawer()) && lastFocus) {
     lastFocus.focus();
   }
   lastFocus = null;
 }
 
+/** Overview's Conversation → Context round trip. Set only when the chat
+    toolbar's Context control opened the inspector, so Close and Esc go back
+    to the same (never remounted) conversation instead of closing the pane. */
+let contextFromChat = false;
+let chatOpenerBeforeContext: HTMLElement | null = null;
+
+function openContextFromChat(button: HTMLElement) {
+  const chatOpener = lastFocus;
+  openRight("context", button);
+  contextFromChat = true;
+  chatOpenerBeforeContext = chatOpener;
+}
+
+/** Overview hides the tabs with the inspector, so focus lands on the
+    Context control the user came from rather than a hidden tab. */
+function returnToChatFromContext() {
+  if (contextFromChat) lastFocus = chatOpenerBeforeContext;
+  contextFromChat = false;
+  chatOpenerBeforeContext = null;
+  rightTab = "conversation";
+  rightOpen = true;
+  applyRightPane();
+  document.getElementById("chat-context")?.focus();
+}
+
 function selectRightTab(tab: RightTab) {
+  if (tab === "conversation" && mode === "spatial" && rightOpen && rightTab === "context") {
+    returnToChatFromContext();
+    return;
+  }
   rightTab = tab;
   rightOpen = true;
   applyRightPane();
-  if (tab === "conversation") {
-    loadChatForWork(selectedWorkId, selectedSessionId);
-  }
 }
 
 /** The Conversation control: opens the shared pane on its conversation tab
@@ -3937,21 +4380,14 @@ function closeDrawers() {
   if (isRightDrawer() && rightOpen) closeRight();
 }
 
-/** Drag + keyboard resize of the right column. The handle lives on the inner
-    edge: the left edge of the right-hand panel, or the right edge when
-    Spatial puts the conversation on the left. Hidden in drawer mode, so the
-    fixed-width drawer is untouched. */
+/** Drag + keyboard resize on the left edge of the right column. Hidden in
+    drawer mode, so the fixed-width drawer is untouched. */
 function installRightResize() {
   const handle = $("#right-resize");
   if (!handle) return;
   let dragging = false;
   let startX = 0;
   let startWidth = 0;
-
-  // Spatial places the conversation on the left; widening there means a
-  // larger positive delta (drag right). Everywhere else the panel is on the
-  // right and widening means a negative delta (drag left).
-  const sign = () => (mode === "spatial" && !isRightDrawer() ? 1 : -1);
 
   handle.addEventListener("pointerdown", (event) => {
     if (isRightDrawer()) return;
@@ -3963,7 +4399,7 @@ function installRightResize() {
   });
   handle.addEventListener("pointermove", (event) => {
     if (!dragging) return;
-    rightColWidth = clampRightCol(startWidth + (event.clientX - startX) * sign());
+    rightColWidth = clampRightCol(startWidth + startX - event.clientX);
     applyRightColWidth();
   });
   const endDrag = () => {
@@ -3977,7 +4413,7 @@ function installRightResize() {
     if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
     event.preventDefault();
     if (rightColWidth === null) rightColWidth = currentRightColWidth();
-    rightColWidth = clampRightCol(rightColWidth + (event.key === "ArrowLeft" ? -1 : 1) * sign() * 20);
+    rightColWidth = clampRightCol(rightColWidth + (event.key === "ArrowLeft" ? 20 : -20));
     applyRightColWidth();
   });
 }
@@ -4008,7 +4444,11 @@ let mcpServers: McpServer[] = [];
 /** The server being edited in the MCP dialog; null = add mode. */
 let editingMcpName: string | null = null;
 let apps: unknown[] = [];
-let agentPresets: unknown[] = [];
+let agentPresets: AgentPresetView[] = [];
+/** Catalog models for the create dialog, keyed by option value. */
+let agentCreateModels = new Map<string, ModelInfo>();
+/** Bumped per dialog open so a slow catalog load from an earlier open is ignored. */
+let agentCreateLoad = 0;
 
 function agentsNotice(text: string, isError = false) {
   const note = $("#agents-notice") as HTMLElement;
@@ -4116,7 +4556,7 @@ function renderAgents() {
       ? "Checking the Loom server…"
       : loomReachable
         ? "No agents registered yet. Send a message and the answering agent appears here."
-        : "The Loom server is offline. No agents are visible.";
+        : `${loomDownClause()}. No agents are visible.`;
     empty.append(text);
     list.append(empty);
     return;
@@ -4342,7 +4782,94 @@ function renderApps() {
   addApp.className = "btn ghost small";
   addApp.textContent = "Add app…";
   addApp.addEventListener("click", openAppCreateDialog);
-  server.append(tls, renew, migrate, components, register, addApp);
+  const costs = document.createElement("button");
+  costs.type = "button";
+  costs.className = "btn ghost small";
+  costs.textContent = "Costs";
+  costs.addEventListener("click", () => {
+    const dialog = $("#knowledge-dialog") as HTMLDialogElement;
+    dialog.replaceChildren();
+    const h2 = document.createElement("h2");
+    h2.textContent = "Cost report";
+    dialog.append(h2);
+    const body = document.createElement("div");
+    body.className = "mcp-tools";
+    const r = costReport();
+    body.append(Object.assign(document.createElement("p"), {
+      textContent: `IDE-recorded turns: $${r.total.toFixed(4)} USD across ${r.runCount} runs (${r.uncosted} without a recorded cost). Sessions: $${r.sessionTotal.toFixed(4)} USD across ${r.sessionCount} sessions (${r.sessionUncosted} without a recorded cost).`,
+    }));
+    const scope = document.createElement("p");
+    scope.className = "wd-sub-label";
+    scope.textContent =
+      "This is the IDE's own record plus the server's per-session totals. Loom exposes no cost-summary endpoint, so this is not complete billing and not an enforceable spending cap.";
+    body.append(scope);
+    if (r.workRows.length > 0) {
+      const h3 = document.createElement("h3");
+      h3.textContent = "Per work item";
+      body.append(h3);
+      for (const [workId, usd] of r.workRows) {
+        const title = workItems.find((w) => w.id === workId)?.title ?? workId;
+        body.append(Object.assign(document.createElement("p"), {
+          textContent: `${title}: $${usd.toFixed(4)} USD`,
+        }));
+      }
+    }
+    const close = document.createElement("button");
+    close.type = "button";
+    close.className = "btn ghost";
+    close.textContent = "Close";
+    close.addEventListener("click", () => dialog.close());
+    body.append(close);
+    dialog.append(body);
+    dialog.showModal();
+  });
+  const pending = document.createElement("button");
+  pending.type = "button";
+  pending.className = "btn ghost small";
+  pending.textContent = "Pending requests";
+  pending.addEventListener("click", () => {
+    const dialog = $("#knowledge-dialog") as HTMLDialogElement;
+    dialog.replaceChildren();
+    const h2 = document.createElement("h2");
+    h2.textContent = "Pending requests";
+    dialog.append(h2);
+    const body = document.createElement("div");
+    body.className = "mcp-tools";
+    const scope = document.createElement("p");
+    scope.className = "wd-sub-label";
+    scope.textContent =
+      "HITL requests arrive only through the live stream — Loom has no list endpoint. This ledger records every request the IDE observed; answer or approve from the chat card, and the status here updates.";
+    body.append(scope);
+    if (pendingHits.length === 0) {
+      body.append(Object.assign(document.createElement("p"), { textContent: "No requests observed yet." }));
+    }
+    for (const p of [...pendingHits].reverse()) {
+      const row = document.createElement("div");
+      row.className = "mcp-tool";
+      const head = document.createElement("div");
+      head.className = "mcp-tool-head";
+      head.append(Object.assign(document.createElement("strong"), {
+        textContent: `${p.status === "resolved" ? "✓" : "•"} ${p.kind} · ${new Date(p.at).toLocaleString()}`,
+      }));
+      row.append(head);
+      row.append(Object.assign(document.createElement("p"), { textContent: p.summary }));
+      const meta = [p.sessionId ? `session ${p.sessionId.slice(0, 8)}` : null, p.agentId ? `agent ${p.agentId.slice(0, 8)}` : null]
+        .filter(Boolean)
+        .join(" · ");
+      if (meta) row.append(Object.assign(document.createElement("p"), { textContent: meta, className: "wd-sub-label" }));
+      row.append(Object.assign(document.createElement("p"), { textContent: p.key, className: "wd-sub-label" }));
+      body.append(row);
+    }
+    const close = document.createElement("button");
+    close.type = "button";
+    close.className = "btn ghost";
+    close.textContent = "Close";
+    close.addEventListener("click", () => dialog.close());
+    body.append(close);
+    dialog.append(body);
+    dialog.showModal();
+  });
+  server.append(tls, renew, migrate, components, register, addApp, costs, pending);
   list.append(server);
 }
 
@@ -4520,6 +5047,77 @@ async function openMcpTools(serverName: string) {
   }
 }
 
+// Feed view — native Loom Feed, read-only (design revision §§2–3).
+// Pages through the Rust feed_read_page command (GET /v1/feed/{project});
+// the credential never reaches this file. Decision-shaped records are
+// display-only. On cursor rejection the view rebuilds from the start;
+// on access loss or an unsupported server it clears the project data.
+let feedState: FeedState = emptyFeedState("my-ai-journey");
+let feedLoading = false;
+let feedLoadGen = 0;
+const FEED_PAGES_PER_LOAD = 20;
+
+function renderFeed() {
+  const list = $("#feed-list") as HTMLElement;
+  const status = $("#feed-status") as HTMLElement;
+  status.textContent = feedState.statusText;
+  status.dataset.feedStatus = feedState.status;
+  list.innerHTML = feedState.events.map((e) =>
+    `<article class="feed-event"><p><strong>${escapeFeedText(feedEventSummary(e))}</strong></p>` +
+    `<p class="feed-meta">${escapeFeedText(e.eventType)} · seq ${escapeFeedText(e.projectSeq)} · ` +
+    `${escapeFeedText(e.authorPrincipalId ?? "unknown")} · ` +
+    `${escapeFeedText(e.recordedAt ?? e.occurredAt ?? "")}` +
+    `${e.mode ? ` · ${escapeFeedText(e.mode)}` : ""}</p></article>`
+  ).join("");
+}
+
+async function loadFeedPage(rebuild = false) {
+  if (feedLoading) return;
+  feedLoading = true;
+  const gen = ++feedLoadGen;
+  const project = feedState.project;
+  try {
+    if (rebuild) feedState = emptyFeedState(project);
+    // Follow nextCursor while the server reports more history, bounded per load.
+    for (let i = 0; i < FEED_PAGES_PER_LOAD; i++) {
+      const page = await feedReadPage(project, feedState.cursor, 50);
+      if (feedState.project !== project) return; // project switched mid-load
+      feedState = applyFeedPage(feedState, page, project);
+      renderFeed();
+      if (!feedState.hasMore) break;
+    }
+  } catch (err) {
+    if (feedState.project !== project) return;
+    const next = classifyFeedError(err instanceof Error ? err.message : String(err));
+    if (next.rebuild && !rebuild) {
+      ($("#feed-status") as HTMLElement).textContent = next.text;
+      if (gen === feedLoadGen) feedLoading = false;
+      await loadFeedPage(true);
+      return;
+    }
+    feedState = next.clear
+      ? clearFeedState(feedState, next.status, next.text)
+      : { ...feedState, status: next.status, statusText: next.text };
+    renderFeed();
+  } finally {
+    if (gen === feedLoadGen) feedLoading = false;
+  }
+}
+
+function initFeedView() {
+  ($("#feed-refresh") as HTMLButtonElement).addEventListener("click", () => { void loadFeedPage(); });
+  ($("#feed-project") as HTMLSelectElement).addEventListener("change", (ev) => {
+    const project = (ev.target as HTMLSelectElement).value;
+    feedState = switchFeedProject(feedState, project);
+    feedLoadGen++; // an in-flight load for the old project discards its result
+    feedLoading = false;
+    renderFeed();
+    void loadFeedPage();
+  });
+  renderFeed();
+  void loadFeedPage();
+}
+
 function initAgentsView() {
   for (const btn of document.querySelectorAll<HTMLButtonElement>("#agents-tabs .tab")) {
     btn.addEventListener("click", () => setAgentsTab(btn.dataset.tab as "agents" | "mcp" | "apps"));
@@ -4556,6 +5154,10 @@ function initAgentsView() {
   $("#agent-create-cancel").addEventListener("click", () => ($("#agent-create-dialog") as HTMLDialogElement).close());
   $("#agent-create-submit").addEventListener("click", () => { void submitAgentCreate(); });
   $("#agent-describe-btn").addEventListener("click", () => { void describeAgent(); });
+  $("#agent-config-rebuild").addEventListener("click", () => {
+    setAgentConfigManual(false);
+    syncAgentConfigFromPickers();
+  });
   $("#trace-close").addEventListener("click", () => ($("#trace-dialog") as HTMLDialogElement).close());
   $("#migration-close").addEventListener("click", () => ($("#migration-dialog") as HTMLDialogElement).close());
   $("#permission-close").addEventListener("click", () => ($("#permission-dialog") as HTMLDialogElement).close());
@@ -4620,35 +5222,222 @@ async function submitMcpServer() {
   }
 }
 
+function agentCreateField<T extends HTMLElement>(id: string): T {
+  return $(`#${id}`) as T;
+}
+
+function setAgentCreateNote(id: string, text: string) {
+  agentCreateField<HTMLElement>(id).textContent = text;
+}
+
+/** True once the JSON was edited by hand or by the Weaver; the pickers then stop overwriting it. */
+let agentConfigManual = false;
+
+function setAgentConfigManual(manual: boolean) {
+  agentConfigManual = manual;
+  agentCreateField<HTMLElement>("agent-config-note").hidden = !manual;
+}
+
+function renderAgentChecklist(containerId: string, rows: ChecklistRow[], checked: Set<string>) {
+  const container = agentCreateField<HTMLElement>(containerId);
+  container.replaceChildren();
+  for (const row of rows) {
+    const label = document.createElement("label");
+    label.className = "agent-create-check";
+    if (row.title) label.title = row.title;
+    const box = document.createElement("input");
+    box.type = "checkbox";
+    box.value = row.value;
+    box.checked = checked.has(row.value);
+    if (row.detail) {
+      const text = document.createElement("span");
+      text.className = "agent-create-check-text";
+      const name = document.createElement("span");
+      name.textContent = row.label;
+      const detail = document.createElement("span");
+      detail.className = "agent-create-check-detail";
+      detail.textContent = row.detail;
+      text.append(name, detail);
+      label.append(box, text);
+    } else {
+      label.append(box, document.createTextNode(row.label));
+    }
+    container.append(label);
+  }
+}
+
+function checkedAgentValues(containerId: string): string[] {
+  return [...agentCreateField<HTMLElement>(containerId).querySelectorAll<HTMLInputElement>("input[type=checkbox]:checked")]
+    .map((box) => box.value);
+}
+
+/** Tool catalog from Loom; null until loaded (or when it failed). */
+let agentToolCatalog: ToolDefinition[] | null = null;
+
+function renderAgentTools(checked: Set<string>) {
+  renderAgentChecklist("agent-tools", toolChecklistRows(agentToolCatalog ?? [], checked), checked);
+}
+
+function selectedAgentPreset(): AgentPresetView | undefined {
+  const id = agentCreateField<HTMLSelectElement>("agent-preset").value;
+  return agentPresets.find((p) => p.id === id);
+}
+
+function applyAgentPresetPick() {
+  const preset = selectedAgentPreset();
+  setAgentCreateNote("agent-preset-note", preset?.description ?? "");
+  renderAgentTools(new Set(preset?.defaults.tools ?? []));
+}
+
+function syncAgentConfigFromPickers() {
+  if (agentConfigManual) return;
+  const model = agentCreateModels.get(agentCreateField<HTMLSelectElement>("agent-model").value);
+  const config = buildAgentConfig({
+    name: agentCreateField<HTMLInputElement>("agent-name").value,
+    description: agentCreateField<HTMLInputElement>("agent-description").value,
+    systemPrompt: agentCreateField<HTMLTextAreaElement>("agent-system-prompt").value,
+    activeProvider: agentCreateField<HTMLSelectElement>("agent-provider").value,
+    llmProvider: model?.provider ?? "",
+    llmModel: model?.id ?? "",
+    tools: checkedAgentValues("agent-tools"),
+    mcpServers: checkedAgentValues("agent-mcp"),
+    skills: parseSkillNames(agentCreateField<HTMLInputElement>("agent-skills").value),
+    patternGuidance: agentCreateField<HTMLInputElement>("agent-patterns").checked,
+    patterns: checkedAgentValues("agent-pattern-list"),
+  }, selectedAgentPreset());
+  agentCreateField<HTMLTextAreaElement>("agent-config").value = JSON.stringify(config, null, 2);
+}
+
+function resetAgentSelect(id: string, emptyLabel: string): HTMLSelectElement {
+  const select = agentCreateField<HTMLSelectElement>(id);
+  select.replaceChildren(new Option(emptyLabel, ""));
+  return select;
+}
+
 async function openAgentCreateDialog() {
   const dialog = $("#agent-create-dialog") as HTMLDialogElement;
+  const load = ++agentCreateLoad;
+  const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
   ($("#agent-create-error") as HTMLElement).hidden = true;
-  ($("#agent-describe") as HTMLTextAreaElement).value = "";
-  ($("#agent-config") as HTMLTextAreaElement).value = "";
-  const preset = $("#agent-preset") as HTMLSelectElement;
-  preset.innerHTML = "";
-  const none = document.createElement("option");
-  none.value = "";
-  none.textContent = "No preset";
-  preset.append(none);
-  dialog.showModal();
-  try {
-    agentPresets = await listAgentPresets();
-  } catch {
-    agentPresets = [];
+  for (const id of ["agent-describe", "agent-name", "agent-description", "agent-system-prompt", "agent-skills"]) {
+    agentCreateField<HTMLInputElement>(id).value = "";
   }
-  for (const raw of agentPresets) {
-    const p = raw as { name?: string; description?: string };
-    const opt = document.createElement("option");
-    opt.value = p.name ?? "";
-    opt.textContent = p.name ?? "(unnamed preset)";
-    preset.append(opt);
-  }
-  preset.onchange = () => {
-    if (!preset.value) return;
-    const picked = agentPresets.find((r) => (r as { name?: string }).name === preset.value);
-    ($("#agent-config") as HTMLTextAreaElement).value = picked ? JSON.stringify(picked, null, 2) : "";
+  agentCreateField<HTMLInputElement>("agent-patterns").checked = true;
+  agentCreateField<HTMLElement>("agent-create-offline").hidden = true;
+  const preset = resetAgentSelect("agent-preset", "Scratch (no preset)");
+  const provider = resetAgentSelect("agent-provider", "Server default");
+  const model = resetAgentSelect("agent-model", "Server default");
+  agentPresets = [];
+  agentCreateModels = new Map();
+  agentToolCatalog = null;
+  renderAgentChecklist("agent-tools", [], new Set());
+  renderAgentChecklist("agent-mcp", [], new Set());
+  renderAgentChecklist("agent-pattern-list", [], new Set());
+  setAgentCreateNote("agent-preset-note", "Loading presets…");
+  setAgentCreateNote("agent-provider-note", "Loading providers…");
+  setAgentCreateNote("agent-model-note", "Loading models…");
+  setAgentCreateNote("agent-tools-note", "Loading tools…");
+  setAgentCreateNote("agent-mcp-note", "Loading MCP servers…");
+  setAgentCreateNote("agent-patterns-note", "Loading patterns…");
+  setAgentConfigManual(false);
+  syncAgentConfigFromPickers();
+  dialog.oninput = (event) => {
+    const id = (event.target as HTMLElement).id;
+    if (id === "agent-describe") return;
+    if (id === "agent-config") return setAgentConfigManual(true);
+    if (id === "agent-preset") applyAgentPresetPick();
+    syncAgentConfigFromPickers();
   };
+  dialog.showModal();
+
+  // Each catalog loads on its own so one failure never blocks the others
+  // or manual entry.
+  const [presets, providers, models, tools, servers, patterns] = await Promise.allSettled([
+    listAgentPresets(),
+    listProviders(),
+    listModels(),
+    listTools(),
+    listMcpServers(),
+    listPatterns(),
+  ]);
+  if (load !== agentCreateLoad) return;
+
+  if (presets.status === "fulfilled") {
+    agentPresets = normalizePresets(presets.value);
+    for (const p of agentPresets) preset.append(new Option(p.label, p.id));
+    setAgentCreateNote("agent-preset-note", agentPresets.length ? "" : "Loom offers no presets — start from scratch.");
+  } else {
+    setAgentCreateNote("agent-preset-note", `Could not load presets: ${errText(presets.reason)}`);
+  }
+
+  if (providers.status === "fulfilled") {
+    for (const p of providers.value) {
+      const detail = [p.config.provider, p.config.model].filter(Boolean).join("/");
+      provider.append(new Option(`${p.name}${detail ? ` (${detail})` : ""}${p.active ? " · active" : ""}`, p.name));
+    }
+    setAgentCreateNote("agent-provider-note", providers.value.length ? "" : "Loom has no named providers — the model below, or the server default, is used.");
+  } else {
+    setAgentCreateNote("agent-provider-note", `Could not load providers: ${errText(providers.reason)}`);
+  }
+
+  if (models.status === "fulfilled") {
+    const groups = new Map<string, HTMLOptGroupElement>();
+    for (const m of models.value) {
+      if (!m.id || !m.provider) continue;
+      let group = groups.get(m.provider);
+      if (!group) {
+        group = document.createElement("optgroup");
+        group.label = m.provider;
+        groups.set(m.provider, group);
+        model.append(group);
+      }
+      const key = `${m.provider}/${m.id}`;
+      agentCreateModels.set(key, m);
+      group.append(new Option(m.name && m.name !== m.id ? `${m.name} (${m.id})` : m.id, key));
+    }
+    setAgentCreateNote("agent-model-note", agentCreateModels.size ? "" : "Loom listed no models — the server default is used.");
+  } else {
+    setAgentCreateNote("agent-model-note", `Could not load models: ${errText(models.reason)}`);
+  }
+
+  if (tools.status === "fulfilled") {
+    agentToolCatalog = tools.value;
+    setAgentCreateNote("agent-tools-note", tools.value.length ? "" : "Loom listed no tools.");
+  } else {
+    setAgentCreateNote("agent-tools-note", `Could not load tools: ${errText(tools.reason)}`);
+  }
+  applyAgentPresetPick();
+
+  if (servers.status === "fulfilled") {
+    renderAgentChecklist("agent-mcp", servers.value.map((s) => ({
+      value: s.name,
+      label: s.enabled ? s.name : `${s.name} (disabled)`,
+      title: s.error || s.status,
+    })), new Set());
+    setAgentCreateNote("agent-mcp-note", servers.value.length ? "" : "No MCP servers are configured in Loom.");
+  } else {
+    setAgentCreateNote("agent-mcp-note", `Could not load MCP servers: ${errText(servers.reason)}`);
+  }
+
+  if (patterns.status === "fulfilled") {
+    const rows = normalizePatterns(patterns.value);
+    renderAgentChecklist("agent-pattern-list", rows.map((p) => ({
+      value: p.name,
+      label: p.domain ? `${p.name} (${p.domain})` : p.name,
+      title: p.description,
+    })), new Set());
+    setAgentCreateNote("agent-patterns-note", rows.length ? "" : "Loom has no patterns loaded.");
+  } else {
+    setAgentCreateNote("agent-patterns-note", `Could not load patterns: ${errText(patterns.reason)}`);
+  }
+
+  const results = [presets, providers, models, tools, servers, patterns];
+  if (results.every((r) => r.status === "rejected")) {
+    const offline = agentCreateField<HTMLElement>("agent-create-offline");
+    offline.textContent = "Local Loom is not reachable, so the pickers are empty. You can still type or paste a config below.";
+    offline.hidden = false;
+  }
+  syncAgentConfigFromPickers();
 }
 
 async function describeAgent() {
@@ -4660,7 +5449,8 @@ async function describeAgent() {
   try {
     const prompt = [
       "You are the Weaver meta-agent. Produce a Loom agent configuration as a single JSON object",
-      "for this description. Include at minimum: name, description, model, and tools.",
+      "for this description. Use only these AgentConfig fields: name, description, system_prompt,",
+      "llm { provider, model }, tools { builtin: [tool names] }. Name is required.",
       "Answer with the JSON object only, no prose.",
       "",
       `Description: ${describe}`,
@@ -4679,6 +5469,7 @@ async function describeAgent() {
     const match = reply.text.match(/\{[\s\S]*\}/);
     if (!match) throw new Error("The Weaver's reply had no JSON config to prefill.");
     ($("#agent-config") as HTMLTextAreaElement).value = JSON.stringify(JSON.parse(match[0]), null, 2);
+    setAgentConfigManual(true);
     err.textContent = "Config proposed — review it, then create the agent.";
   } catch (e) {
     err.textContent = `Could not build a config: ${e instanceof Error ? e.message : String(e)}`;
@@ -4697,6 +5488,11 @@ async function submitAgentCreate() {
     err.hidden = false;
     return;
   }
+  if (typeof config.name !== "string" || !config.name.trim()) {
+    err.textContent = "The agent needs a name.";
+    err.hidden = false;
+    return;
+  }
   err.hidden = true;
   try {
     const created = await createAgent(config);
@@ -4712,47 +5508,132 @@ async function submitAgentCreate() {
   }
 }
 
-async function openTraceDialog(traceId: string) {
+async function openTraceDialog(traceId: string, source = "") {
   const dialog = $("#trace-dialog") as HTMLDialogElement;
   const body = $("#trace-body") as HTMLElement;
+  const generation = ++traceDialogGeneration;
+  if (!dialog.open) dialog.showModal();
+  await mountTraceExplorer(body, traceId, source, () => generation === traceDialogGeneration, () => { void openTraceDialog(traceId, source); });
+}
+
+/** Render the recorded trace (summary, execution graph, span inspector)
+    into `body`. Shared by the trace dialog and the Knowledge graph's
+    drill-down; `isCurrent` drops stale loads. */
+async function mountTraceExplorer(body: HTMLElement, traceId: string, source: string, isCurrent: () => boolean, retryLoad: () => void) {
   body.replaceChildren();
   body.append(Object.assign(document.createElement("p"), { textContent: "Loading trace…" }));
-  dialog.showModal();
+  let trace: Trace;
   try {
-    const trace = await getTrace(traceId);
-    body.replaceChildren();
-    const dl = document.createElement("dl");
-    dl.className = "trace-summary";
-    const rows: [string, string][] = [
-      ["Trace", trace.id],
-      ["Session", trace.session_id || "(none)"],
-      ["Total duration", `${trace.total_duration_ms} ms`],
-      ["Spans", String(trace.spans?.length ?? 0)],
-    ];
-    for (const [label, value] of rows) {
-      const dt = document.createElement("dt");
-      dt.textContent = label;
-      const dd = document.createElement("dd");
-      dd.textContent = value;
-      dl.append(dt, dd);
-    }
-    body.append(dl);
-    for (const span of trace.spans ?? []) {
-      const row = document.createElement("div");
-      row.className = "trace-span";
-      const name = document.createElement("strong");
-      name.textContent = span.name;
-      const meta = document.createElement("span");
-      meta.textContent = `${span.status} · ${Math.round(span.duration_us / 1000)} ms`;
-      row.append(name, meta);
-      body.append(row);
-    }
+    trace = await getTrace(traceId, source || undefined);
   } catch (err) {
+    if (!isCurrent()) return;
+    const problem = classifySpanError(err instanceof Error ? err.message : String(err));
     body.replaceChildren();
-    body.append(Object.assign(document.createElement("p"), {
-      textContent: `Could not load the trace: ${err instanceof Error ? err.message : String(err)}`,
-    }));
+    const where = source ? ` (read from trace source ${source})` : "";
+    const p = Object.assign(document.createElement("p"), { className: "trace-problem", textContent: problem.text + where });
+    p.dataset.state = problem.state;
+    const retry = Object.assign(document.createElement("button"), { type: "button", className: "btn ghost", textContent: "Try again" });
+    retry.addEventListener("click", retryLoad);
+    body.append(p, retry);
+    return;
   }
+  if (!isCurrent()) return;
+  body.replaceChildren();
+  const dl = document.createElement("dl");
+  dl.className = "trace-summary";
+  const rows: [string, string][] = [
+    ["Trace", trace.id],
+    ["Session", trace.session_id || "(none)"],
+    ["Span time sum", typeof trace.total_duration_ms === "number" ? `${trace.total_duration_ms} ms` : "not recorded"],
+    ["Spans", String(trace.spans?.length ?? 0)],
+    ["Read from", trace.read_from || (source ? `${source} (trace source)` : "Connected Loom")],
+  ];
+  // A live trace that arrived with only its root span is an incomplete
+  // record, not a complete execution: name it here so it is never read as
+  // a full execution. A stored live capture keeps showing it until a
+  // re-capture stores more spans.
+  if (liveTraceRootOnly(trace, source)) {
+    rows.push(["Trace completeness", "Incomplete — only the root span was returned; no child spans were recorded for this execution."]);
+  }
+  for (const [label, value] of rows) {
+    const dt = document.createElement("dt");
+    dt.textContent = label;
+    const dd = document.createElement("dd");
+    dd.textContent = value;
+    dl.append(dt, dd);
+  }
+  body.append(dl);
+  body.append(Object.assign(document.createElement("p"), { className: "trace-problem", textContent: "Loom sums each span's whole milliseconds, including nested or overlapping spans; this is not elapsed time." }));
+  if (!(trace.spans?.length) && !trace.root_span) {
+    body.append(Object.assign(document.createElement("p"), { className: "trace-problem", textContent: "Loom recorded no spans for this trace." }));
+    return;
+  }
+  const layout = document.createElement("div");
+  layout.className = "trace-explorer";
+  const host = document.createElement("div");
+  host.className = "exec-host";
+  const side = document.createElement("section");
+  side.className = "trace-inspector";
+  side.setAttribute("aria-label", "Span inspector");
+  const head = document.createElement("div");
+  head.className = "exec-inspector-head";
+  const title = document.createElement("h3");
+  const focusBtn = Object.assign(document.createElement("button"), { type: "button", className: "btn ghost", textContent: "Focus" });
+  head.append(title, focusBtn);
+  const tabs = document.createElement("div");
+  tabs.className = "exec-tabs";
+  const pre = document.createElement("pre");
+  pre.className = "exec-pre";
+  side.append(head, tabs, pre);
+  layout.append(host, side);
+  body.append(layout);
+
+  const spans = [...(trace.spans ?? [])];
+  if (trace.root_span && !spans.some((s) => s.id === trace.root_span!.id)) spans.unshift(trace.root_span);
+  // Show roots and their immediate children on entry. Deeper branches are
+  // disclosed explicitly, rather than opening an unreadable full tree.
+  let collapsed = initialSpanCollapse(trace);
+  let selected: string | null = null;
+  let focus: string | null = null;
+  let tab: SpanTab = "Summary";
+  let refit = true;
+  const SPAN_TABS: readonly SpanTab[] = ["Summary", "Attributes", "Timing", "Raw"];
+  const graph = createExecutionGraph(host, {
+    onSelect(id) {
+      selected = id; tab = "Summary";
+      // A selected folded node reveals its immediate children in one step.
+      collapsed.delete(id);
+      draw();
+    },
+    onToggle(id) { collapsed.has(id) ? collapsed.delete(id) : collapsed.add(id); draw(); },
+    onToggleAll(collapse) {
+      collapsed = collapse ? new Set(projectSpans(trace).nodes.filter((n) => n.descendants > 0).map((n) => n.id)) : new Set();
+      draw();
+    },
+  });
+  focusBtn.addEventListener("click", () => { focus = focus ? null : selected; refit = true; draw(); });
+  function draw() {
+    const model = projectSpans(trace, collapsed);
+    if (focus && !model.nodes.some((n) => n.id === focus)) focus = null;
+    graph.update(focusGraph(model, focus), selected, {
+      refit,
+      ...(model.duplicates.length ? { note: `${model.duplicates.length} duplicate span ID${model.duplicates.length === 1 ? "" : "s"} (first occurrence shown): ${model.duplicates.slice(0, 3).join(", ")}${model.duplicates.length > 3 ? "…" : ""}` } : {}),
+    });
+    refit = false;
+    const span = spans.find((s) => s.id === selected);
+    focusBtn.hidden = !span;
+    focusBtn.textContent = focus ? "Show whole trace" : "Focus";
+    if (!span) {
+      title.textContent = "";
+      tabs.replaceChildren();
+      pre.textContent = "Select a span to inspect what Loom recorded.";
+      return;
+    }
+    title.textContent = span.name;
+    renderInspectorTabs(tabs, SPAN_TABS, tab, (t) => { tab = t; draw(); });
+    pre.textContent = inspectSpan(span, trace, tab);
+  }
+  draw();
 }
 
 function showSessionNote(text: string, isError = false) {
@@ -4824,7 +5705,7 @@ function renderSessionDetail(): HTMLElement {
     ["Messages", String(sessionDetail.conversation_count)],
     ["Created", sessionDetail.created_at > 0 ? new Date(sessionDetail.created_at * 1000).toLocaleString() : "—"],
     ["Updated", sessionDetail.updated_at > 0 ? new Date(sessionDetail.updated_at * 1000).toLocaleString() : "—"],
-    ["Total cost", `$${sessionDetail.total_cost_usd.toFixed(4)}`],
+    ["Total cost", typeof sessionDetail.total_cost_usd === "number" ? `$${sessionDetail.total_cost_usd.toFixed(4)}` : "not reported"],
     ["Artifacts", String(sessionDetail.artifact_count)],
   ];
 
@@ -4881,11 +5762,25 @@ function renderSessionDetail(): HTMLElement {
     keep.value = "";
     keep.textContent = "Keep current model";
     modelSel.append(keep);
+    // Grouped by provider so the picker keeps the model/provider
+    // distinction the read-only catalogue used to show.
+    const groups = new Map<string, HTMLOptGroupElement>();
     for (const m of models) {
       const opt = document.createElement("option");
       opt.value = m.id;
       opt.textContent = m.name || m.id;
-      modelSel.append(opt);
+      if (!m.provider) {
+        modelSel.append(opt);
+        continue;
+      }
+      let group = groups.get(m.provider);
+      if (!group) {
+        group = document.createElement("optgroup");
+        group.label = m.provider;
+        groups.set(m.provider, group);
+        modelSel.append(group);
+      }
+      group.append(opt);
     }
     modelSel.addEventListener("change", async () => {
       if (!modelSel.value) return;
@@ -5177,9 +6072,11 @@ function renderArtifacts() {
     const empty = document.createElement("div");
     empty.className = "flat-row empty-row";
     const title = document.createElement("strong");
-    title.textContent = "Loom offline";
+    title.textContent = loomAuthRefused ? "Loom not authorized" : "Loom offline";
     const text = document.createElement("p");
-    text.textContent = "The Loom server is not reachable, so no artifacts are visible.";
+    text.textContent = loomAuthRefused
+      ? "Loom refused the connection, so no artifacts are visible. Set LOOM_SERVER_TOKEN and restart the IDE."
+      : "The Loom server is not reachable, so no artifacts are visible.";
     empty.append(title, text);
     list.append(empty);
     return;
@@ -5345,22 +6242,23 @@ function setQualityTier(tier: "High" | "Balanced" | "Low") {
   frame?.contentWindow?.postMessage({ type: "loom-quality", tier }, location.origin);
 }
 
-/** The bench scene background (charcoal/dusk/moss/night), persisted and pushed
-    to the player over the spatial bridge so the skybox follows the Settings
-    choice. The IDs are validated again in Unity's ApplyBackground. */
+/** Host CSS atmosphere; the transparent player keeps rendering only the sphere. */
 const BACKGROUND_KEY = "loom-ide-tauri:background";
-const BACKGROUNDS: { id: string; label: string }[] = [
-  { id: "charcoal", label: "Charcoal" },
-  { id: "dusk", label: "Dusk" },
-  { id: "moss", label: "Moss" },
-  { id: "night", label: "Night sky" },
+const BACKGROUNDS: { id: string; label: string; desc: string }[] = [
+  { id: "charcoal", label: "Charcoal", desc: "Dims the Sombrero photograph to a quiet neutral grey" },
+  { id: "dusk", label: "Dusk", desc: "Warm rose tint over the Sombrero photograph" },
+  { id: "moss", label: "Moss", desc: "Green tint over the Sombrero photograph" },
+  { id: "night", label: "Night sky", desc: "Deep blue tint over the Sombrero photograph" },
+  { id: "sombrero", label: "Sombrero Galaxy", desc: "The photograph without a tint" },
 ];
-let backgroundId: string = localStorage.getItem(BACKGROUND_KEY) ?? "charcoal";
-if (!BACKGROUNDS.some((b) => b.id === backgroundId)) backgroundId = "charcoal";
+let backgroundId: string = localStorage.getItem(BACKGROUND_KEY) ?? "sombrero";
+if (!BACKGROUNDS.some((b) => b.id === backgroundId)) backgroundId = "sombrero";
+document.documentElement.dataset.background = backgroundId;
 
 function setBackground(id: string) {
   if (!BACKGROUNDS.some((b) => b.id === id)) return;
   backgroundId = id;
+  document.documentElement.dataset.background = id;
   localStorage.setItem(BACKGROUND_KEY, id);
   notifySpatialBackground(id);
 }
@@ -5502,6 +6400,9 @@ function buildChatContext(owner = captureExecutionOwner()): Record<string, strin
   }
   if (selectedSessionId) context.session_id = selectedSessionId;
   if (selectedAgentId) context.agent_id = selectedAgentId;
+  // Loom files this request's trace under the active project.
+  const project = activeLocalProjectName();
+  if (project) context.project = project;
   return Object.keys(context).length > 0 ? context : undefined;
 }
 
@@ -5513,7 +6414,7 @@ function saveChatDraft() {
 
 function restoreChatDraft() {
   const input = $("#chat-text") as HTMLInputElement;
-  input.value = localStorage.getItem(CHAT_DRAFT_KEY) ?? "";
+  if (!input.value) input.value = localStorage.getItem(CHAT_DRAFT_KEY) ?? "";
 }
 function showChatHint() {
   const log = $("#chat-log");
@@ -5540,6 +6441,22 @@ function renderChatScope() {
     : "Conversation not linked to a work item";
 }
 
+/** Assistant text is Markdown: render it escape-first (chat-markdown.ts).
+    Links open detached, the same way server pages open elsewhere. */
+function setReplyText(bubble: HTMLElement, text: string) {
+  bubble.classList.add("md");
+  bubble.innerHTML = renderChatMarkdown(text);
+  if (bubble.dataset.mdLinks) return;
+  bubble.dataset.mdLinks = "1";
+  bubble.addEventListener("click", (ev) => {
+    const link = (ev.target as Element | null)?.closest?.("a[href]");
+    if (!link || !bubble.contains(link)) return;
+    ev.preventDefault();
+    const href = link.getAttribute("href") ?? "";
+    if (isSafeChatHref(href)) window.open(href, "_blank", "noopener,noreferrer");
+  });
+}
+
 function addChatMessage(
   who: "user" | "loom",
   text: string,
@@ -5562,7 +6479,8 @@ function addChatMessage(
 
   const bubble = document.createElement("div");
   bubble.className = "bubble";
-  bubble.textContent = text;
+  if (who === "loom") setReplyText(bubble, text);
+  else bubble.textContent = text;
   msg.append(bubble);
 
   if (reply?.card) {
@@ -5588,6 +6506,7 @@ function addChatMessage(
     traceBtn.textContent = "View trace ›";
     traceBtn.addEventListener("click", () => { void openTraceDialog(reply.trace_id as string); });
     msg.append(traceBtn);
+    if (live) knowledgeGraph.tracesChanged();
   }
 
   if (who === "loom" && live) {
@@ -5642,6 +6561,10 @@ interface StreamReplyState {
   runId: string;
   /** The turn's cost from the completion event (USD); null = unknown. */
   costUsd: number | null;
+  /** The turn's trace ID from the completion event (loom.proto
+      WeaveProgress.trace_id, field 25); null when the server recorded no
+      trace for the turn — the mirror of the unary path's reply.trace_id. */
+  traceId: string | null;
   finished: boolean;
   /** True once this stream has triggered the chat-panel expansion. */
   expanded: boolean;
@@ -5658,6 +6581,16 @@ function scrollChat() {
 function renderChatControls() {
   const stop = $("#chat-stop") as HTMLButtonElement | null;
   if (stop) stop.hidden = !(chatInFlight > 0 && activeStreamId !== null);
+}
+
+/** The trace ID carried by one WeaveProgress event, if any. The SSE wire
+    is snake_case (`trace_id`); a camelCase `traceId` is accepted only as
+    a defensive alias. Blank values are not a trace — the server sends an
+    empty trace_id on intermediate events. */
+function streamTraceId(e: LoomStreamEvent["event"] & object): string | null {
+  const raw = (e as { trace_id?: unknown; traceId?: unknown }).trace_id
+    ?? (e as { traceId?: unknown }).traceId;
+  return typeof raw === "string" && raw.trim() ? raw.trim() : null;
 }
 
 /** A streamed weave's progress: partial tokens, tool lifecycle, and
@@ -5681,7 +6614,7 @@ function handleStreamEvent(p: LoomStreamEvent) {
     setLoomReachable(true);
     if (typeof e.partial_content === "string" && e.partial_content !== st.text) {
       st.text = e.partial_content;
-      st.bubble.textContent = st.text;
+      setReplyText(st.bubble, st.text);
       scrollChat();
     }
     // The completion event carries the turn's CostInfo (snake_case on the
@@ -5689,6 +6622,15 @@ function handleStreamEvent(p: LoomStreamEvent) {
     const cost = (e as { cost?: { total_cost_usd?: number } }).cost?.total_cost_usd;
     if (typeof cost === "number" && st.costUsd === null) {
       st.costUsd = cost;
+    }
+    // The same completion event carries the turn's trace ID
+    // (WeaveProgress.trace_id, set on COMPLETED and FAILED, empty on
+    // intermediate events). First non-empty observation wins, mirroring
+    // the unary path's reply.trace_id; a turn with no tracer stays null
+    // instead of inventing an ID.
+    if (st.traceId === null) {
+      const traceId = streamTraceId(e);
+      if (traceId) st.traceId = traceId;
     }
     if (e.is_tool_started || e.is_tool_completed) {
       renderToolLine(st, e);
@@ -5766,6 +6708,11 @@ function renderHitlCard(
   const isApproval = hitl.kind === "approval" || hitl.request_type === "approval";
   const isResource = hitl.kind === "resource";
 
+  // Record the observed request in the local pending ledger so it can be
+  // revisited even after the stream ends (QC-07 closure; the server has
+  // no list endpoint).
+  trackPendingHit(hitl, st);
+
   const head = document.createElement("strong");
   head.className = "chat-clarification-title";
   head.textContent = isApproval ? "Approval requested" : isResource ? "Resource hold" : "A question for you";
@@ -5826,6 +6773,7 @@ function renderHitlCard(
       const sid = st.sessionId ?? activeStreamSessionId;
       if (!sid) throw new Error("The conversation session is not known yet — no answer was sent.");
       await answerClarification(sid, hitl.question_id ?? "", answer);
+      resolvePendingHit(hitl.request_id?.trim() || hitl.question_id?.trim() || "");
       finishCard("Answered — the agent continues.", false);
     } catch (err) {
       const text = `Could not deliver the answer: ${err instanceof Error ? err.message : String(err)}`;
@@ -5841,6 +6789,7 @@ function renderHitlCard(
     for (const control of controls) control.disabled = true;
     try {
       await respondHumanRequest(hitl.request_id, status);
+      resolvePendingHit(hitl.request_id?.trim() || "");
       finishCard(status === "approved" ? "Approved — the hold is released." : "Denied — the hold is released.", false);
     } catch (err) {
       const text = `Could not answer the hold: ${err instanceof Error ? err.message : String(err)}`;
@@ -5978,6 +6927,7 @@ function finishStream(
       costUsd: st.costUsd,
       costSource: st.costUsd === null ? undefined : "weave completion event",
       sessionId: st.sessionId,
+      traceId: st.traceId,
     });
     setSphereState("idle");
     return;
@@ -5992,10 +6942,20 @@ function finishStream(
       window.setTimeout(() => {
         void getLoomStatus().then((s) => {
           loomReconnecting = false;
-          setLoomReachable(s.online);
+          setLoomReachable(s.online, s.detail);
         });
       }, 3000);
     }
+    // A 401 is not a disconnection either (issue 014's sibling): the server
+    // is up but refused the credential. Name it, flip the pill to
+    // "not authorized", and do not schedule a reconnect re-probe — a
+    // restart is required, so re-probing would only re-confirm the 401.
+    // Inline auth test (not isLoomAuthError): this handler is sliced out
+    // and run standalone in chat-lifecycle.test.ts, where only
+    // isLoomConnectionError is whitelisted — keep the literal in sync with
+    // isLoomAuthError above.
+    const authFailure = error !== undefined && /HTTP 40[13]|authentication required|unauthenticated|unauthorized/i.test(error);
+    if (authFailure) setLoomReachable(false, error);
     const note = document.createElement("p");
     note.className = "chat-stopped error";
     // A validation rejection is not a disconnection (issue 014): the
@@ -6003,7 +6963,9 @@ function finishStream(
     const wasDisconnected = error !== undefined && isLoomConnectionError(new Error(error));
     note.textContent = wasDisconnected
       ? `Loom stopped answering: ${error}.`
-      : `Loom rejected the turn: ${error ?? "unknown error"}.`;
+      : authFailure
+        ? `Loom is not authorized: ${error}. Set LOOM_SERVER_TOKEN and restart the IDE, then send your message again.`
+        : `Loom rejected the turn: ${error ?? "unknown error"}.`;
     st.msg.append(note);
     if (st.text.trim()) {
       // A partial reply is real content: keep it for the conversation,
@@ -6020,6 +6982,7 @@ function finishStream(
         costUsd: st.costUsd,
         costSource: st.costUsd === null ? undefined : "weave completion event",
         sessionId: st.sessionId,
+        traceId: st.traceId,
       });
       setSphereState("error");
       return;
@@ -6027,7 +6990,9 @@ function finishStream(
     addChatError(
       wasDisconnected
         ? `Could not reach Loom: ${error ?? "unknown error"}. Start the Loom service and send your message again.`
-        : `Loom rejected the message: ${error ?? "unknown error"}.`,
+        : authFailure
+          ? `Loom is not authorized: ${error ?? "unknown error"}. Set LOOM_SERVER_TOKEN and restart the IDE, then send your message again.`
+          : `Loom rejected the message: ${error ?? "unknown error"}.`,
     );
     recordRunSettle(st.runId, {
       status: "failed",
@@ -6036,6 +7001,7 @@ function finishStream(
       costUsd: st.costUsd,
       costSource: st.costUsd === null ? undefined : "weave completion event",
       sessionId: st.sessionId,
+      traceId: st.traceId,
     });
     setSphereState("error");
     // Return the failed text to the composer so it survives a close —
@@ -6051,19 +7017,36 @@ function finishStream(
   // kind === "done": adopt the session, finalize the message, refresh.
   void (async () => {
     const finalText = st.text.trim();
+    // Cache the Markdown source, not the rendered text, so a reload
+    // renders the same structure.
+    const shown = finalText ? st.text : "Loom finished without streaming text.";
     if (!finalText) {
-      st.bubble.textContent = "Loom finished without streaming text.";
+      st.bubble.textContent = shown;
     }
     loomVerified = true;
     setLoomReachable(true);
-    cacheChatMessage(st.cacheKey, "loom", st.bubble.textContent || "");
+    cacheChatMessage(st.cacheKey, "loom", shown);
     recordRunSettle(st.runId, {
       status: "succeeded",
       partial: false,
       costUsd: st.costUsd,
       costSource: st.costUsd === null ? undefined : "weave completion event",
       sessionId: st.sessionId,
+      traceId: st.traceId,
     });
+    // A streamed turn links to its live trace exactly like the unary
+    // path's "View trace ›" button (addChatMessage): the trace ID came
+    // from the completion event, so the button opens that turn's trace.
+    if (st.traceId) {
+      const traceBtn = document.createElement("button");
+      traceBtn.type = "button";
+      traceBtn.className = "chat-trace";
+      traceBtn.textContent = "View trace ›";
+      const traceId = st.traceId;
+      traceBtn.addEventListener("click", () => { void openTraceDialog(traceId); });
+      st.msg.append(traceBtn);
+      knowledgeGraph.tracesChanged();
+    }
     if (st.sessionId && !sessions.some((s) => s.id === st.sessionId)) {
       await refreshSessions();
     }
@@ -6199,13 +7182,20 @@ async function sendChatUnary(
       localStorage.setItem(CHAT_DRAFT_KEY, clean);
     }
     const connectionFailure = isLoomConnectionError(err);
-    if (connectionFailure) setLoomReachable(false);
     const detail = err instanceof Error ? err.message : String(err);
+    // Inline auth test (not isLoomAuthError): this function is sliced out
+    // and run standalone in chat-lifecycle.test.ts — keep the literal in
+    // sync with isLoomAuthError above.
+    const authFailure = /HTTP 40[13]|authentication required|unauthenticated|unauthorized/i.test(detail);
+    if (connectionFailure) setLoomReachable(false);
+    if (authFailure) setLoomReachable(false, detail);
     if (connectionFailure) {
       const guidance = /looms serve|Start the Loom/i.test(detail)
         ? ""
         : " Start the Loom service and send your message again.";
       addChatError(`Could not reach Loom: ${detail}.${guidance}`);
+    } else if (authFailure) {
+      addChatError(`Loom is not authorized: ${detail}. Set LOOM_SERVER_TOKEN and restart the IDE, then send your message again.`);
     } else {
       // A validation rejection is not a disconnection (issue 014).
       addChatError(`Loom rejected the message: ${detail}.`);
@@ -6302,6 +7292,7 @@ async function sendChat(text: string) {
     startedAt,
     runId,
     costUsd: null,
+    traceId: null,
     finished: false,
     expanded: false,
   };
@@ -6364,15 +7355,6 @@ async function sendChat(text: string) {
 const SESSION_KEY = "loom-ide-tauri:session";
 const AGENT_KEY = "loom-ide-tauri:agent";
 
-function sessionLabel(s: Session): string {
-  const name = s.name?.trim();
-  if (name) {
-    const agent = s.agent_name?.trim();
-    return agent && agent !== name ? `${name} — ${agent}` : name;
-  }
-  return `Session ${s.id.slice(0, 8)}`;
-}
-
 function renderSessionBar() {
   const sel = $("#session-select") as HTMLSelectElement;
   const previous = selectedSessionId ?? sel.value;
@@ -6402,7 +7384,7 @@ function renderSessionBar() {
     sessions.length === 0
       ? loomReachable
         ? "No sessions yet"
-        : "The Loom server is offline. Sessions are unavailable"
+        : `${loomDownClause()}. Sessions are unavailable`
       : sessions.length === SESSIONS_LIMIT
         ? "Showing 500 sessions — there may be more"
         : "Conversation session";
@@ -6437,7 +7419,7 @@ function renderAgentBar() {
     agents.length === 0
       ? loomReachable
         ? "No agents registered"
-        : "The Loom server is offline — agents are unavailable"
+        : `${loomDownClause()} — agents are unavailable`
       : "Agent";
 }
 
@@ -6469,10 +7451,19 @@ async function refreshAgents() {
 // ---- New Loom data refresh functions (exposing more of the Loom API) ----
 
 async function refreshSessionDetail(sessionId: string) {
+  if (selectedSessionId !== sessionId) return;
+  const request = ++sessionDetailRequest;
+  if (sessionDetail?.id !== sessionId) {
+    sessionDetail = null;
+    renderInspectorContext();
+  }
   try {
-    sessionDetail = await getSession(sessionId);
+    const detail = await getSession(sessionId);
+    if (request !== sessionDetailRequest || selectedSessionId !== sessionId) return;
+    sessionDetail = detail;
     setLoomReachable(true);
   } catch (err) {
+    if (request !== sessionDetailRequest || selectedSessionId !== sessionId) return;
     sessionDetail = null;
     if (isLoomConnectionError(err)) setLoomReachable(false);
   }
@@ -6723,6 +7714,81 @@ function saveRunRecords() {
   }
 }
 
+// ---------------------------------------------------------------------------
+// Pending-request ledger (QC-07/W-? closure): HITL requests arrive only
+// through the live stream (Loom exposes no list endpoint), so the IDE
+// records each one it observes and lets the human revisit them here.
+// This is a local, stream-derived ledger — not a server poll.
+// ---------------------------------------------------------------------------
+
+interface PendingHit {
+  key: string;
+  kind: "approval" | "resource" | "question";
+  summary: string;
+  sessionId: string | null;
+  agentId: string | null;
+  at: number;
+  status: "pending" | "resolved";
+}
+
+const PENDING_KEY = "loom-ide-tauri:pending-hits";
+
+let pendingHits: PendingHit[] = [];
+
+function loadPendingHits() {
+  try {
+    const raw = localStorage.getItem(PENDING_KEY);
+    if (!raw) return;
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) throw new Error("pending ledger is not an array");
+    pendingHits = (parsed as PendingHit[]).filter(
+      (p) => p && typeof p === "object" && typeof p.key === "string" && typeof p.status === "string",
+    );
+  } catch {
+    pendingHits = [];
+  }
+}
+
+function savePendingHits() {
+  try {
+    localStorage.setItem(PENDING_KEY, JSON.stringify(pendingHits.slice(-200)));
+  } catch {
+    /* best-effort */
+  }
+}
+
+function trackPendingHit(
+  hitl: { request_id?: string; question_id?: string; question?: string; summary?: string; kind?: string; request_type?: string },
+  st: { sessionId: string | null; agentId: string | null },
+) {
+  const key = hitl.request_id?.trim() || hitl.question_id?.trim() || "";
+  if (!key || pendingHits.some((p) => p.key === key)) return;
+  const kind =
+    hitl.kind === "approval" || hitl.request_type === "approval"
+      ? "approval"
+      : hitl.kind === "resource"
+        ? "resource"
+        : "question";
+  pendingHits.push({
+    key,
+    kind,
+    summary: hitl.question?.trim() || hitl.summary?.trim() || "(no summary)",
+    sessionId: st.sessionId,
+    agentId: st.agentId,
+    at: Date.now(),
+    status: "pending",
+  });
+  savePendingHits();
+}
+
+function resolvePendingHit(key: string) {
+  const p = pendingHits.find((h) => h.key === key);
+  if (p && p.status === "pending") {
+    p.status = "resolved";
+    savePendingHits();
+  }
+}
+
 function recordRunStart(
   record: Omit<RunRecord, "id" | "endedAt" | "status" | "partial">,
 ): string {
@@ -6747,8 +7813,7 @@ function recordRunSettle(
     traceId?: string | null;
     sessionId?: string | null;
   },
-) {
-  const run = runRecords.find((r) => r.id === id);
+) {  const run = runRecords.find((r) => r.id === id);
   if (!run) return;
   run.status = update.status;
   run.partial = update.partial;
@@ -6765,6 +7830,32 @@ function recordRunSettle(
     turns only — not complete billing, not an enforceable cap. */
 function recordedTotalUsd(): number {
   return runRecords.reduce((sum, r) => sum + (typeof r.costUsd === "number" ? r.costUsd : 0), 0);
+}
+
+/** An aggregate cost report over the IDE's durable run records and the
+    server's per-session totals. Scope is stated in the UI: IDE-recorded
+    turns plus session totals — not complete server billing (Loom exposes
+    no cost-summary endpoint) and not an enforceable spending cap. */
+function costReport() {
+  const costed = runRecords.filter((r) => typeof r.costUsd === "number" && r.costUsd !== null);
+  const uncosted = runRecords.length - costed.length;
+  const total = costed.reduce((sum, r) => sum + (r.costUsd as number), 0);
+  const byWork = new Map<string, number>();
+  for (const r of costed) {
+    const key = r.workId ?? "(no work item)";
+    byWork.set(key, (byWork.get(key) ?? 0) + (r.costUsd as number));
+  }
+  const workRows = [...byWork.entries()].sort((a, b) => b[1] - a[1]);
+  const sessionCost = sessionCostTotal(sessions as { total_cost_usd?: number | null }[]);
+  return {
+    total,
+    uncosted,
+    runCount: runRecords.length,
+    workRows,
+    sessionTotal: sessionCost.total,
+    sessionUncosted: sessionCost.uncosted,
+    sessionCount: sessions.length,
+  };
 }
 
 function renderChatMessages(msgs: CachedChatMsg[]) {
@@ -6792,7 +7883,11 @@ function loadChatForWork(workId: string | null, sessionId: string | null) {
   const key = workId ?? UNASSIGNED_KEY;
   const cached = chatCache.get(key);
   if (cached && cached.length > 0) {
+    // Cache-first: show the cached copy now, then replace it with the
+    // selected session's recorded history once that fetch succeeds. Without
+    // the fetch, picking another session kept showing this work's last chat.
     renderChatMessages(cached);
+    if (sessionId) void loadChatHistory(sessionId, workId);
     return;
   }
   if (sessionId) {
@@ -6809,12 +7904,13 @@ async function loadChatHistory(sessionId: string, workId: string | null) {
   try {
     const messages = await getSessionHistory(sessionId);
     setLoomReachable(true);
-    const msgs: CachedChatMsg[] = messages
-      .filter((m) => m.content && m.content.trim())
-      .map((m) => ({
-        who: m.role === "user" ? "user" : "loom",
-        text: m.content,
-      }));
+    // The selection moved on while this was loading: leave the log alone.
+    if (selectedSessionId !== sessionId) return;
+    const msgs: CachedChatMsg[] = messages.flatMap((m) =>
+      m.content && m.content.trim()
+        ? [m.role === "user" ? { who: "user", text: recordedUserRequest(m.content) } : { who: "loom", text: m.content }]
+        : [],
+    );
     if (workId) {
       chatCache.set(workId, msgs.slice(-CHAT_CACHE_MAX_PER_WORK));
       saveChatCache();
@@ -7382,7 +8478,7 @@ function buildArmRow(exp: Experiment, arm: ExperimentArm): HTMLElement {
   run.disabled = !loomReachable || arm.status === "running";
   run.title = loomReachable
     ? "Runs this arm as a real Loom request in the current session."
-    : "The Loom server is offline — an arm run needs it.";
+    : `${loomDownClause()} — an arm run needs it.`;
   run.addEventListener("click", () => runExperimentArm(exp, arm));
   actions.append(run);
   if (arm.status === "running") {
@@ -7600,7 +8696,7 @@ async function clearExperimentDecisionHandler(expId: string) {
 /** Run one arm as a real Loom request in the current session. */
 async function runExperimentArm(exp: Experiment, arm: ExperimentArm) {
   if (!loomReachable) {
-    addChatError("The Loom server is offline — an arm run needs it.");
+    addChatError(`${loomDownClause()} — an arm run needs it.`);
     return;
   }
   // Capture the work at send time: the reply (and the session link) belong
@@ -7726,10 +8822,36 @@ const ALL_VIEWS: Mode[] = [
   "agents",
   "artifacts",
   "knowledge",
+  "feed",
 ];
 
 // The workspace destinations offered from the View menu. Spatial leads so
 // the home view is reachable now that the footer is gone.
+function layoutOrbitalNav() {
+  const nav = document.querySelector<HTMLElement>(".orbital-nav");
+  const frame = document.querySelector<HTMLIFrameElement>("#spatial-frame");
+  const stage = nav?.parentElement;
+  if (!nav || !frame || !stage || !stage.clientWidth || !stage.clientHeight || !frame.offsetWidth) return;
+  const buttons = [...nav.querySelectorAll<HTMLButtonElement>("button")];
+  // The frame fills the stage, so its centre is the sphere's centre.
+  const orbit = layoutOrbit(
+    { w: stage.clientWidth, h: stage.clientHeight },
+    { x: frame.offsetLeft + frame.offsetWidth / 2, y: frame.offsetTop + frame.offsetHeight / 2 },
+    { w: frame.offsetWidth, h: frame.offsetHeight },
+    buttons.map((button) => ({ w: button.offsetWidth, h: button.offsetHeight })),
+  );
+  nav.style.setProperty("--orbit-cx", `${orbit.cx}px`);
+  nav.style.setProperty("--orbit-cy", `${orbit.cy}px`);
+  nav.style.setProperty("--orbit-a", `${orbit.a}px`);
+  nav.style.setProperty("--orbit-b", `${orbit.b}px`);
+  nav.style.setProperty("--orbit-tilt", `${orbit.tiltDeg}deg`);
+  buttons.forEach((button, i) => {
+    button.style.left = `${orbit.anchors[i].x}px`;
+    button.style.top = `${orbit.anchors[i].y}px`;
+  });
+  nav.dataset.orbit = orbit.fits ? "ring" : "clamped";
+}
+
 const VIEW_MENU_MODES = ["spatial", "code", "experiment", "work", "agents", "knowledge"] as const;
 
 let appMenu: ReturnType<typeof installAppMenu> | null = null;
@@ -7759,7 +8881,7 @@ function initAppMenu() {
       items: [
         ...textEditingActions(),
         "separator",
-        { label: "Find work and notes…", run: openGlobalSearch },
+        { label: "Find work and notes…", shortcut: "Ctrl+K", run: openGlobalSearch },
       ],
     },
     {
@@ -7811,11 +8933,11 @@ function initAppMenu() {
         { label: "Quality: Low", radio: true, checked: () => qualityTier === "Low",
           run: () => setQualityTier("Low") },
         "separator",
-        // Scene background (selectable skybox): three procedural gradients and
-        // one imported CC0 HDRI. The choice persists and reaches the player
-        // over the spatial bridge; Unity swaps RenderSettings.skybox.
+        // Backgrounds remain host CSS, independent of the sphere's Loom state.
+        // They apply only to Overview; other views keep their reading surfaces.
         ...BACKGROUNDS.map((background) => ({
-          label: `Background: ${background.label}`,
+          label: `Overview background: ${background.label}`,
+          description: `${background.desc}. Overview only; other views keep their reading background.`,
           radio: true,
           checked: () => backgroundId === background.id,
           run: () => setBackground(background.id),
@@ -7866,13 +8988,31 @@ function currentLoomState(): SphereState {
     document.querySelector<HTMLInputElement>("#chat-text")?.value ?? "", sphereState === "completed");
 }
 
+/** A supervisor update: re-probe the gateway when the backend comes up or
+    goes away, so the pill and the views follow the backend's lifecycle. */
+function applyBackendStatus(next: LoomBackendStatus) {
+  const was = backendStatus?.phase;
+  backendStatus = next;
+  // Startup could not reach the backend: now that it is up, start over so
+  // every view loads from loom.db.
+  if (next.phase === "ready" && isTauri && !workspaceConnected && workspaceError) {
+    location.reload();
+    return;
+  }
+  if (next.phase !== was && (next.phase === "ready" || loomReachable)) {
+    void getLoomStatus().then((s) => setLoomReachable(s.online, s.detail));
+  }
+  renderStatusPill();
+}
+
 function renderStatusPill() {
   const pill = $("#loom-status");
   const text = $("#loom-status-text");
+  const backendPill = loomReachable ? null : backendOfflinePill(backendStatus);
   if (!loomStatusKnown) {
-    text.textContent = "Checking Loom…";
+    text.textContent = backendPill?.text ?? "Checking Loom…";
     pill.classList.remove("live");
-    pill.title = "Checking whether the Loom server answers on localhost:5006.";
+    pill.title = backendPill?.title ?? "Checking whether the Loom server answers on localhost:5006.";
   } else if (loomReconnecting) {
     text.textContent = "Reconnecting…";
     pill.classList.remove("live");
@@ -7892,15 +9032,31 @@ function renderStatusPill() {
     pill.classList.remove("live");
     pill.title =
       "The Loom server answers on localhost:5006, but no Loom-level response has been verified yet.";
+  } else if (loomAuthRefused) {
+    // The probe answered 401: the server is up but refused the credential,
+    // so the pill must not say "offline" or "start the server".
+    text.textContent = "Loom not authorized";
+    pill.classList.remove("live");
+    pill.title =
+      "Loom refused the connection (HTTP 401). The server requires auth: set LOOM_SERVER_TOKEN and restart the IDE.";
+  } else if (backendPill) {
+    text.textContent = backendPill.text;
+    pill.classList.remove("live");
+    pill.title = backendPill.title;
   } else {
     text.textContent = "Loom offline";
     pill.classList.remove("live");
     pill.title =
       "The Loom server is not reachable at localhost:5006. Start the server to connect.";
   }
+  const owner = loomReachable ? backendOwnerNote(backendStatus) : "";
+  if (owner) pill.title += ` ${owner}`;
   const state = currentLoomState();
   pill.title += ` ${CAPTIONS[state]}`;
   pill.dataset.state = state;
+  $("#overview-sphere")?.setAttribute("data-state", state);
+  const caption = document.getElementById("spatial-state-caption");
+  if (caption) caption.textContent = !loomStatusKnown ? "Checking the connection to Loom…" : `${text.textContent} · ${CAPTIONS[state]}`;
   notifySpatialState(state);
 }
 
@@ -7909,16 +9065,21 @@ function setMode(next: Mode) {
     closeMenus();
     return;
   }
+  if (mode === "knowledge" && next !== "knowledge") closeGraphCompanion();
   if (document.body.classList.contains("left-open")) closeLeftDrawer(false);
   if (mode === "spatial") spatialPane = { tab: rightTab, open: rightOpen };
   else otherPane = { tab: rightTab, open: rightOpen };
   const previousDrawer = isRightDrawer();
   const pane = next === "spatial" ? spatialPane : mode === "spatial" ? otherPane : { tab: rightTab, open: rightOpen };
   mode = next;
-  rightTab = pane.tab;
+  rightTab = pane.tab === "trace" && next !== "knowledge" ? "context" : pane.tab;
   rightOpen = isRightDrawer() && !previousDrawer ? false : pane.open;
   if (!rightOpen) resetRightColWidth();
   rightWasDrawer = isRightDrawer();
+  // The work catalogue lives inside the Work view; Experiment keeps it in the left pane.
+  const workPanel = document.getElementById("work-panel");
+  const workHome = document.getElementById(next === "work" ? "work-catalogue-slot" : "left-col");
+  if (workPanel && workHome && workPanel.parentElement !== workHome) workHome.append(workPanel);
   const search = document.querySelector<HTMLElement>(".search-wrap");
   if (search) $(next === "knowledge" ? "#knowledge-search-slot" : "#work-search-slot").append(search);
   if (next === "knowledge" || next === "spatial") { void knowledge?.refresh(); }
@@ -8090,12 +9251,72 @@ function initCodeEditor() {
 // ---------------------------------------------------------------------------
 
 async function init() {
+  if (isTauri) await connectWorkspaceAtStartup();
   loadLayers();
+  installLocalProjects(document.getElementById("local-project-controls")!);
   applyLayerClasses();
-  rightOpen = !isRightDrawer();
+  rightOpen = mode === "spatial" ? window.matchMedia("(min-width: 1100px)").matches : !isRightDrawer();
   rightWasDrawer = isRightDrawer();
   applyRightPane();
   initAppMenu();
+  renderAttention(attentionItems);
+  renderInspectorEmpty();
+  loadChatCache();
+  loadRunRecords();
+  loadPendingHits();
+  loadOwnershipMaps();
+  // Chat starts empty, with a short hint. A draft typed earlier is
+  // restored, so closing the panel never loses an unsent message.
+  showChatHint();
+  if (workspaceError) addChatError(`Your work could not be loaded from Loom, so changes will not be saved yet: ${workspaceError}`);
+  if (workspaceNotesError) addChatError(`Your existing Knowledge notes could not be imported into Loom (they are untouched on disk): ${workspaceNotesError}`);
+  restoreChatDraft();
+  renderStatusPill();
+  $("#chat-text").addEventListener("input", saveChatDraft);
+  $("#chat-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const input = $("#chat-text") as HTMLInputElement;
+    const text = input.value;
+    input.value = "";
+    localStorage.removeItem(CHAT_DRAFT_KEY);
+    await sendChat(text);
+  });
+
+  // Streaming weave events arrive over the backend's SSE bridge.
+  if (isTauri) {
+    await listen<LoomStreamEvent>("loom-stream", (event) => {
+      handleStreamEvent(event.payload);
+    });
+    await listen<StreamEnvelope<WorkflowProgressEvent>>("loom-workflow", (event) => {
+      handleWorkflowStreamEvent(event.payload);
+    });
+    await listen<StreamEnvelope<AbTestEvent>>("loom-abtest", (event) => {
+      handleAbtestEvent(event.payload);
+    });
+    await listen<StreamEnvelope<unknown>>("loom-session", (event) => {
+      handleSessionEvent(event.payload);
+    });
+    await listen<StreamEnvelope<unknown>>("loom-tasks", (event) => {
+      handleTaskBoardEvent(event.payload);
+    });
+    await listen<StreamEnvelope<unknown>>("loom-patterns", (event) => {
+      handlePatternEvent(event.payload);
+    });
+    await listen<StreamEnvelope<unknown>>("loom-skills", (event) => {
+      handleSkillImportEvent(event.payload);
+    });
+    await listen<LoomBackendStatus>(BACKEND_STATUS_EVENT, (event) => {
+      applyBackendStatus(event.payload);
+    });
+    void getLoomBackendStatus().then((s) => { if (s) applyBackendStatus(s); }).catch(() => {});
+  }
+  const stopBtn = $("#chat-stop") as HTMLButtonElement | null;
+  if (stopBtn) stopBtn.addEventListener("click", () => {
+    if (activeStreamId) {
+      const st = activeStreams.get(activeStreamId);
+      if (st) requestChatCancellation(activeStreamId, st);
+    }
+  });
   // Initialize local views before any Loom requests finish.
   initCodeEditor();
   // Monaco follows the app's Dark/White appearance (set via data-theme).
@@ -8107,9 +9328,10 @@ async function init() {
   knowledge = installKnowledge(() => setMode("knowledge"), (count, failed) => { pendingKnowledge = count; knowledgeFailed = failed; renderStatusPill(); }, refreshSpatialVault, (container) => { knowledgeEvidenceHost = container; renderEvidence(); }, (skillName) => {
     const owner = captureExecutionOwner();
     return trackUnaryExecution(owner, "Skill classification", () => classifySkill(skillName, owner.workId, owner.intentId));
-  });
+  }, (parent, notes, edges) => knowledgeGraph.render(parent, notes, edges), () => closeGraphCompanion());
   installSpatialWorkbench((object) => {
     switch (object) {
+      case "Overview": setMode("spatial"); break;
       case "Work": setMode("work"); break;
       case "Code": setMode("code"); break;
       case "Experiments": setMode("experiment"); break;
@@ -8118,21 +9340,25 @@ async function init() {
       case "Notes": setMode("knowledge"); break;
       default: break;
     }
-  }, () => ({ work: workItems.length, experiments: experiments.length }), currentLoomState, () => backgroundId);
+  }, () => ({ work: workItems.length, experiments: experiments.length }), currentLoomState, () => backgroundId, () => qualityTier);
   // Right pane tabs.
   $("#tab-context").addEventListener("click", () => {
     selectRightTab("context");
   });
   $("#tab-conversation").addEventListener("click", () => selectRightTab("conversation"));
+  $("#tab-trace").addEventListener("click", () => selectRightTab("trace"));
   $("#right-col")?.addEventListener("keydown", (e) => {
     const event = e as KeyboardEvent;
     if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
     const target = event.target as HTMLElement;
     if (!target.closest(".inspector-tabs")) return;
     event.preventDefault();
-    selectRightTab(rightTab === "context" ? "conversation" : "context");
+    const tabs: RightTab[] = mode === "knowledge" ? ["context", "conversation", "trace"] : ["context", "conversation"];
+    const index = tabs.indexOf(rightTab);
+    selectRightTab(tabs[(index + (event.key === "ArrowRight" ? 1 : tabs.length - 1)) % tabs.length]);
+    if (mode === "spatial" && rightTab === "conversation") return;
     document
-      .getElementById(rightTab === "context" ? "tab-context" : "tab-conversation")
+      .getElementById(`tab-${rightTab}`)
       ?.focus();
   });
   // Artifact tabs.
@@ -8163,6 +9389,10 @@ async function init() {
     if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === "n") { e.preventDefault(); void knowledge?.newNote(); return; }
     if (e.key === "Escape") {
       if (document.getElementById("decision-dialog-overlay")) return; // handled by its trap
+      if (mode === "spatial" && rightOpen) {
+        closeRight();
+        return;
+      }
       if (
         document.body.classList.contains("left-open") ||
         (isRightDrawer() && document.body.classList.contains("right-open"))
@@ -8201,15 +9431,38 @@ async function init() {
     }
   });
 
+  $("#overview-sphere").addEventListener("click", () => {
+    setMode("spatial");
+    $("#spatial-frame").focus();
+  });
+  document.querySelectorAll<HTMLButtonElement>(".orbital-nav [data-workspace-mode]").forEach(button => {
+    button.addEventListener("click", () => {
+      setMode(button.dataset.workspaceMode as Mode);
+      if (button.dataset.workspaceSection === "evidence") knowledge?.showEvidence?.();
+      // The clicked shortcut is now hidden; focus the persistent way back.
+      $("#overview-sphere").focus();
+    });
+  });
+  // Keep the shortcuts on the ring around the sphere as the stage resizes
+  // (window size, Context/Conversation opening, label font loading).
+  const orbitStage = document.querySelector<HTMLElement>(".spatial-stage");
+  if (orbitStage) {
+    const orbitObserver = new ResizeObserver(() => layoutOrbitalNav());
+    orbitObserver.observe(orbitStage);
+    document.querySelectorAll(".orbital-nav button").forEach((button) => orbitObserver.observe(button));
+    layoutOrbitalNav();
+  }
+
   // Header: the objective banner opens the selected work in the Work view.
   $("#objective-btn").addEventListener("click", () => setMode("work"));
 
   $("#chat-toggle").addEventListener("click", (e) => {
     if (rightOpen && rightTab === "conversation") closeRight();
-    else openRight("conversation", e.currentTarget as HTMLElement);
+    else focusChat(e.currentTarget as HTMLElement);
   });
   $("#left-close").addEventListener("click", () => closeLeftDrawer());
   $("#right-close").addEventListener("click", () => closeRight());
+  $("#chat-context").addEventListener("click", (e) => openContextFromChat(e.currentTarget as HTMLElement));
   $("#scrim").addEventListener("click", () => closeDrawers());
   installRightResize();
   window.addEventListener("resize", () => {
@@ -8281,17 +9534,19 @@ async function init() {
       // work when no intent was active; pick it up in the header.
       await refreshIntents();
       // Give the new work its own Loom session when the server is up.
+      let sessionError: string | null = null;
       if (loomReachable) {
         try {
           const created = await createSession(title, selectedAgentId ?? undefined);
           sessions = [created, ...sessions.filter((s) => s.id !== created.id)];
           const linked = await setWorkSession(item.id, created.id);
           workItems = workItems.map((w) => (w.id === linked.id ? linked : w));
-        } catch {
-          // The work item still exists; the session is best-effort.
+        } catch (error) {
+          sessionError = error instanceof Error ? error.message : String(error);
         }
       }
       selectWork(item.id);
+      if (sessionError) addChatError(`Work was created without a session: ${sessionError}`);
     } catch (err) {
       // Inline error on the form itself; the list keeps its state.
       const form = $("#new-work-form");
@@ -8318,7 +9573,7 @@ async function init() {
   // not flash "offline" while the server is actually up.
   try {
     const status = await getLoomStatus();
-    setLoomReachable(status.online);
+    setLoomReachable(status.online, status.detail);
   } catch {
     setLoomReachable(false);
   }
@@ -8383,9 +9638,6 @@ async function init() {
   // session is the source of truth for the conversation; switch to it.
   await refreshAgents();
   await refreshSessions();
-  loadChatCache();
-  loadRunRecords();
-  loadOwnershipMaps();
   syncSessionToWork();
   // Restore the saved session/agent selection when no work item supplies
   // one (the keys were previously written but never read back).
@@ -8395,6 +9647,7 @@ async function init() {
       selectedSessionId = savedSession;
       renderSessionBar();
       loadChatForWork(selectedWorkId, savedSession);
+      void refreshSessionDetail(savedSession);
     }
   }
   if (!selectedAgentId) {
@@ -8410,6 +9663,11 @@ async function init() {
     selectedSessionId = v || null;
     if (v) localStorage.setItem(SESSION_KEY, v);
     else localStorage.removeItem(SESSION_KEY);
+    if (v) void refreshSessionDetail(v);
+    else {
+      sessionDetail = null;
+      renderInspectorContext();
+    }
     // Keep the work item linked to the chosen session.
     if (selectedWorkId) {
       try {
@@ -8425,12 +9683,9 @@ async function init() {
     // change, and the log is only replaced once the history fetch succeeds.
     if (v) {
       loadChatForWork(selectedWorkId, v);
-      void refreshSessionDetail(v);
       void ensureSessionSubscription();
     } else {
       clearChat();
-      sessionDetail = null;
-      renderInspectorContext();
       sessionSubId = null;
     }
   });
@@ -8452,6 +9707,7 @@ async function init() {
       selectedSessionId = created.id;
       localStorage.setItem(SESSION_KEY, created.id);
       renderSessionBar();
+      void refreshSessionDetail(created.id);
       if (selectedWorkId) {
         try {
           const updated = await setWorkSession(selectedWorkId, created.id);
@@ -8475,66 +9731,41 @@ async function init() {
     }
   });
 
-  // Chat starts empty, with a short hint. A draft typed earlier is
-  // restored, so closing the panel never loses an unsent message.
-  showChatHint();
-  restoreChatDraft();
-  renderStatusPill();
-  $("#chat-text").addEventListener("input", saveChatDraft);
-  $("#chat-form").addEventListener("submit", async (e) => {
-    e.preventDefault();
-    const input = $("#chat-text") as HTMLInputElement;
-    const text = input.value;
-    input.value = "";
-    localStorage.removeItem(CHAT_DRAFT_KEY);
-    await sendChat(text);
-  });
-
-  // Streaming weave events arrive over the backend's SSE bridge.
-  if (isTauri) {
-    await listen<LoomStreamEvent>("loom-stream", (event) => {
-      handleStreamEvent(event.payload);
-    });
-    await listen<StreamEnvelope<WorkflowProgressEvent>>("loom-workflow", (event) => {
-      handleWorkflowStreamEvent(event.payload);
-    });
-    await listen<StreamEnvelope<AbTestEvent>>("loom-abtest", (event) => {
-      handleAbtestEvent(event.payload);
-    });
-    await listen<StreamEnvelope<unknown>>("loom-session", (event) => {
-      handleSessionEvent(event.payload);
-    });
-    await listen<StreamEnvelope<unknown>>("loom-tasks", (event) => {
-      handleTaskBoardEvent(event.payload);
-    });
-    await listen<StreamEnvelope<unknown>>("loom-patterns", (event) => {
-      handlePatternEvent(event.payload);
-    });
-    await listen<StreamEnvelope<unknown>>("loom-skills", (event) => {
-      handleSkillImportEvent(event.payload);
-    });
-  }
-  const stopBtn = $("#chat-stop") as HTMLButtonElement | null;
-  if (stopBtn) stopBtn.addEventListener("click", () => {
-    if (activeStreamId) {
-      const st = activeStreams.get(activeStreamId);
-      if (st) requestChatCancellation(activeStreamId, st);
-    }
-  });
   // The header pill is also the re-check control: click to probe again.
   $("#loom-status").addEventListener("click", () => {
-    void getLoomStatus().then((s) => setLoomReachable(s.online));
+    if (backendWantsRetry(backendStatus)) {
+      void restartLoomBackend().then(applyBackendStatus).catch(() => {});
+    }
+    void getLoomStatus().then((s) => setLoomReachable(s.online, s.detail));
   });
   $("#session-delete").addEventListener("click", () => { void deleteSelectedSession(); });
   $("#session-resume").addEventListener("click", () => { void resumeSelectedSession(); });
   initAgentsView();
+  initFeedView();
+  trajectoryView = installTrajectoryView();
+  // Both discovery and native durable trajectories belong to Knowledge → Graph.
+  // Preserve exact IDs and trace source; do not create an inferred graph link.
+  const openOnGraph = (id: string, source: string, recorded?: ImportedTrace) => {
+    closeGraphCompanion();
+    if (knowledge?.showGraph) knowledge.showGraph(); else setMode("knowledge");
+    knowledgeGraph.openRecordedTrace(id, source, recorded);
+    openRight("trace");
+  };
+  traceBrowser = installTraceBrowser(openOnGraph);
+  $("#graph-trace-form").addEventListener("submit", (ev) => {
+    ev.preventDefault();
+    const id = ($("#graph-trace-id") as HTMLInputElement).value.trim();
+    if (id) openOnGraph(id, traceBrowser?.source() ?? "");
+  });
+  $("#graph-browser-close").addEventListener("click", closeGraphCompanion);
+  $("#graph-history-close").addEventListener("click", closeGraphCompanion);
 
   // Continuous re-probe while offline (§2.2.3): the connection state
   // revalidates itself every 10 s instead of staying stale. The one-shot
   // re-check after a stream error stays for its faster first response.
   window.setInterval(() => {
     if (document.hidden || !loomStatusKnown || loomReachable) return;
-    void getLoomStatus().then((s) => setLoomReachable(s.online));
+    void getLoomStatus().then((s) => setLoomReachable(s.online, s.detail));
   }, 10000);
 
   // Provider A/B and workflow schedules.

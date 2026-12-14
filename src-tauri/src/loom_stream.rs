@@ -323,8 +323,22 @@ pub fn pattern_updates_stream(app: AppHandle, request_id: String) -> Result<(), 
     )
 }
 
+/// The boards-stream path (proto/loom/v1/task.proto: StreamTaskUpdates —
+/// GET /v1/boards/{board_id}/updates:stream). The board id is percent-
+/// encoded: a raw id could break the route or smuggle a path segment.
+pub(crate) fn board_updates_path(board_id: &str) -> String {
+    format!(
+        "/v1/boards/{}/updates:stream",
+        percent_encode(board_id.trim())
+    )
+}
+
 /// Stream task updates for a board (GET /v1/boards/{id}/updates:stream) as
-/// `loom-tasks` events, so the Work board updates live (§4.2.3).
+/// `loom-tasks` events, so the Work board updates live (§4.2.3). Auth over
+/// REST is subject to the backend's gateway bearer handling (gap 8): the
+/// IDE sends LOOM_SERVER_TOKEN on this stream like every other Loom call,
+/// and a 401 from the server surfaces as a stream error, never as
+/// silently stale board state.
 #[tauri::command]
 pub fn task_updates_stream(
     app: AppHandle,
@@ -339,7 +353,7 @@ pub fn task_updates_stream(
         request_id,
         "loom-tasks",
         "GET",
-        format!("/v1/boards/{}/updates:stream", percent_encode(&board_id)),
+        board_updates_path(&board_id),
         Value::Null,
     )
 }
@@ -1051,6 +1065,31 @@ fn read_response_events<R: BufRead>(
     })
 }
 
+/// Build the raw HTTP/1.1 request for a Loom stream. Streams use their own
+/// TCP connection (SSE), so they must carry the same bearer token the unary
+/// path (`loom_http_raw`) when the server runs with required JWT auth. An
+/// invalid token is a hard error, never a silently omitted header.
+/// `pub(crate)` so the serialized bearer-auth test in gateway_tests.rs can
+/// assert on the built request without a network round-trip.
+pub(crate) fn stream_request(
+    method: &str,
+    path: &str,
+    addr: &std::net::SocketAddr,
+    slot_origin: &str,
+    body: &str,
+) -> Result<String, String> {
+    let auth = match super::loom_server_token() {
+        Ok(Some(token)) => format!("Authorization: Bearer {token}\r\n"),
+        Ok(None) => String::new(),
+        Err(e) => return Err(e),
+    };
+    Ok(format!(
+        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\n{slot_origin}{auth}Content-Type: application/json\r\nAccept: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        body.len(),
+        body
+    ))
+}
+
 /// Consume one stream from Loom: connect, write the request, decode the
 /// response (head, chunked/Content-Length framing), and re-emit decoded
 /// events as Tauri events.
@@ -1090,11 +1129,7 @@ fn run_stream<R: tauri::Runtime>(
     } else {
         ""
     };
-    let request = format!(
-        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\n{slot_origin}Content-Type: application/json\r\nAccept: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-        body.len(),
-        body
-    );
+    let request = stream_request(method, path, &addr, slot_origin, body)?;
     stream
         .write_all(request.as_bytes())
         .map_err(|e| e.to_string())?;
@@ -1149,6 +1184,20 @@ mod tests {
         );
         assert!(clarification_ack(&serde_json::json!({"success": true})).is_err());
         assert!(clarification_ack(&serde_json::json!({})).is_err());
+    }
+
+    #[test]
+    fn board_updates_path_matches_the_stream_task_updates_route() {
+        assert_eq!(
+            board_updates_path("board-1"),
+            "/v1/boards/board-1/updates:stream"
+        );
+        // The id is one path segment: a slash in it is encoded, not routed.
+        assert_eq!(board_updates_path("a/b"), "/v1/boards/a%2Fb/updates:stream");
+        assert_eq!(
+            board_updates_path("  board-2  "),
+            "/v1/boards/board-2/updates:stream"
+        );
     }
 
     #[test]

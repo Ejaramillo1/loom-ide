@@ -1,0 +1,16 @@
+
+> loom-ide-tauri@0.0.0 test
+> vitest run --run
+
+
+ RUN  v5.1.0 /home/ed/loom-ide-tauri
+
+
+ Test Files  16 passed (16)
+      Tests  144 passed (144)
+   Start at  19:10:52
+   Duration  3.20s (import 64%, tests 25%, transform 6%, worker 4%)
+
+    Isolate  16 workers spawned · ~285ms startup each (spawn + environment, per file)
+             at least ~1.23s faster with isolate: false — reuses workers across files instead of one per file
+

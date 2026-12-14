@@ -1,0 +1,22 @@
+$ npm run test:spatial
+
+> loom-ide-tauri@0.0.0 test:spatial
+> node scripts/workspace-smoke.mjs
+
+desktop-dark {"width":1366,"height":650,"bodyWidth":1366,"chatParent":"spatial-chat-slot","shortcuts":[{"label":"Work","x":438.578125,"y":130.953125,"w":51.703125,"h":34},{"label":"Experiments","x":618.28125,"y":236.03125,"w":92.390625,"h":34},{"label":"Evidence","x":633.2734375,"y":408.328125,"w":74.15625,"h":34},{"label":"Agents","x":433.4921875,"y":509.203125,"w":61.875,"h":34},{"label":"Knowledge","x":221.6015625,"y":408.328125,"w":85.5625,"h":34},{"label":"Code","x":232.3515625,"y":236.03125,"w":52.3125,"h":34}],"work":{"x":0,"y":0,"w":0,"h":0,"hidden":true},"chat":{"x":928.890625,"y":76,"w":409.796875,"h":562,"hidden":false},"composer":{"x":943.890625,"y":579,"w":379.796875,"h":44,"hidden":false},"sphere":{"x":27.3125,"y":76,"w":874.265625,"h":532,"hidden":false},"context":{"x":0,"y":0,"w":0,"h":0,"hidden":true},"attention":{"x":0,"y":0,"w":0,"h":0,"hidden":true},"canvas":874} exceptions []
+reference-light {"width":1671,"height":941,"bodyWidth":1671,"chatParent":"spatial-chat-slot","shortcuts":[{"label":"Work","x":573.6484375,"y":170.328125,"w":51.703125,"h":34},{"label":"Experiments","x":862.7734375,"y":332.875,"w":92.390625,"h":34},{"label":"Evidence","x":880.984375,"y":599.4375,"w":74.15625,"h":34},{"label":"Agents","x":568.5625,"y":755.46875,"w":61.875,"h":34},{"label":"Knowledge","x":247.234375,"y":599.4375,"w":85.5625,"h":34},{"label":"Code","x":254.765625,"y":332.875,"w":52.3125,"h":34}],"work":{"x":0,"y":0,"w":0,"h":0,"hidden":true},"chat":{"x":1197.59375,"y":76,"w":440,"h":853,"hidden":false},"composer":{"x":1212.59375,"y":870,"w":410,"h":44,"hidden":false},"sphere":{"x":33.40625,"y":76,"w":1132.1875,"h":823,"hidden":false},"context":{"x":0,"y":0,"w":0,"h":0,"hidden":true},"attention":{"x":0,"y":0,"w":0,"h":0,"hidden":true},"canvas":1132} exceptions []
+tablet {"width":900,"height":720,"bodyWidth":900,"chatParent":"spatial-chat-slot","shortcuts":[{"label":"Work","x":424.1484375,"y":139.359375,"w":51.703125,"h":34},{"label":"Experiments","x":627.1484375,"y":256.671875,"w":92.390625,"h":34},{"label":"Evidence","x":642.84375,"y":449.0625,"w":74.15625,"h":34},{"label":"Agents","x":419.0625,"y":561.6875,"w":61.875,"h":34},{"label":"Knowledge","x":183.859375,"y":449.0625,"w":85.5625,"h":34},{"label":"Code","x":193.90625,"y":256.671875,"w":52.3125,"h":34}],"work":{"x":0,"y":0,"w":0,"h":0,"hidden":true},"chat":{"x":448,"y":56,"w":440,"h":652,"hidden":false},"composer":{"x":463,"y":649,"w":410,"h":44,"hidden":false},"sphere":{"x":18,"y":76,"w":864,"h":594,"hidden":false},"context":{"x":0,"y":0,"w":0,"h":0,"hidden":true},"attention":{"x":0,"y":0,"w":0,"h":0,"hidden":true},"canvas":864} exceptions []
+mobile {"width":390,"height":740,"bodyWidth":390,"chatParent":"spatial-chat-slot","shortcuts":[{"label":"Work","x":169.1484375,"y":139.625,"w":51.703125,"h":34},{"label":"Experiments","x":270.5234375,"y":257.328125,"w":92.390625,"h":34},{"label":"Evidence","x":283.21875,"y":450.375,"w":74.15625,"h":34},{"label":"Agents","x":164.0625,"y":563.375,"w":61.875,"h":34},{"label":"Knowledge","x":30.484375,"y":450.375,"w":85.5625,"h":34},{"label":"Code","x":43.53125,"y":257.328125,"w":52.3125,"h":34}],"work":{"x":0,"y":0,"w":0,"h":0,"hidden":true},"chat":{"x":12,"y":56,"w":366,"h":672,"hidden":false},"composer":{"x":27,"y":669,"w":336,"h":44,"hidden":false},"sphere":{"x":16,"y":76,"w":358,"h":596,"hidden":false},"context":{"x":0,"y":0,"w":0,"h":0,"hidden":true},"attention":{"x":0,"y":0,"w":0,"h":0,"hidden":true},"canvas":358} exceptions []
+Visual states: 32 captures passed; shader failure and retry passed.
+{
+  "passed": true,
+  "viewports": [
+    "desktop-dark",
+    "reference-light",
+    "tablet",
+    "mobile"
+  ],
+  "exceptions": 0
+}
+
+EXIT_CODE=0
