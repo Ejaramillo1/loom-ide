@@ -165,7 +165,7 @@ import { inspectorEmptyText, showModelCatalog } from "./inspector-state";
 import { listen } from "@tauri-apps/api/event";
 import { applyCodeTheme, createCodeEditor, languageForPath, setCodeLanguage, type CodeEditor } from "./monaco";
 import type { Trace } from "./api";
-import { classifySpanError, focusGraph, inspectSpan, projectSpans, type SpanTab } from "./execution-graph";
+import { classifySpanError, focusGraph, initialSpanCollapse, inspectSpan, projectSpans, type SpanTab } from "./execution-graph";
 import { createExecutionGraph, renderInspectorTabs } from "./execution-graph-view";
 import { installTrajectoryView } from "./trajectory-view";
 import { installTraceBrowser, liveTraceRootOnly } from "./trace-browser";
@@ -5526,7 +5526,7 @@ async function mountTraceExplorer(body: HTMLElement, traceId: string, source: st
   if (trace.root_span && !spans.some((s) => s.id === trace.root_span!.id)) spans.unshift(trace.root_span);
   // Show roots and their immediate children on entry. Deeper branches are
   // disclosed explicitly, rather than opening an unreadable full tree.
-  let collapsed = new Set(projectSpans(trace).nodes.filter((n) => n.parent && n.descendants > 0).map((n) => n.id));
+  let collapsed = initialSpanCollapse(trace);
   let selected: string | null = null;
   let focus: string | null = null;
   let tab: SpanTab = "Summary";
