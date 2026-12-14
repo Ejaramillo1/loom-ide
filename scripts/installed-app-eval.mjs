@@ -8,6 +8,7 @@
 //   node scripts/installed-app-eval.mjs "document.title"
 //   node scripts/installed-app-eval.mjs --file check.js
 //   node scripts/installed-app-eval.mjs --screenshot out.png
+//   node scripts/installed-app-eval.mjs --click 640 320   (a real mouse click at viewport x, y)
 //
 // The expression may be async (it is awaited). The result is printed as JSON.
 import { readFileSync, writeFileSync } from "node:fs";
@@ -51,7 +52,13 @@ function connect(url) {
 
 const cdp = await connect((await target()).webSocketDebuggerUrl);
 try {
-  if (args[0] === "--screenshot") {
+  if (args[0] === "--click") {
+    const [x, y] = [Number(args[1]), Number(args[2])];
+    for (const type of ["mouseMoved", "mousePressed", "mouseReleased"]) {
+      await cdp.send("Input.dispatchMouseEvent", { type, x, y, button: "left", buttons: type === "mousePressed" ? 1 : 0, clickCount: 1 });
+    }
+    console.log(`clicked ${x},${y}`);
+  } else if (args[0] === "--screenshot") {
     const shot = await cdp.send("Page.captureScreenshot", { format: "png" });
     writeFileSync(args[1], Buffer.from(shot.data, "base64"));
     console.log(args[1]);

@@ -134,6 +134,26 @@ export function recordedParent(span: TraceSpan, trace: Trace, flow: Flow): Recor
   return { state: "recorded", span: parent, hiddenByCycle: true };
 }
 
+/** Integrity of the loaded records, independent of disclosure and layout.
+ * An unresolved recorded parent is never repaired by visual proximity.
+ */
+export function flowIntegrity(trace: Trace, flow: Flow): { missingParents: string[]; invalidAncestry: string[] } {
+  const spans = [...(trace.spans ?? [])];
+  if (trace.root_span && !spans.some((s) => s.id === trace.root_span!.id)) spans.unshift(trace.root_span);
+  const ids = new Set(spans.map((s) => s.id));
+  const visited = new Set<string>();
+  const missingParents: string[] = [];
+  const invalidAncestry: string[] = [];
+  for (const s of spans) {
+    if (visited.has(s.id)) continue; // first occurrence is the graph's authority
+    visited.add(s.id);
+    if (!s.parent_id) continue;
+    if (!ids.has(s.parent_id)) missingParents.push(s.id);
+    else if (flow.parents.get(s.id) !== s.parent_id) invalidAncestry.push(s.id);
+  }
+  return { missingParents, invalidAncestry };
+}
+
 export function flowRootSpan(trace: Trace, flow: Flow): TraceSpan | undefined {
   return trace.root_span ?? flow.nodes.find((n) => n.kind === "span" && n.span && !flow.parents.get(n.span.id))?.span;
 }
