@@ -27,6 +27,10 @@ import {
   getExperiments,
   getIntents,
   getLoomStatus,
+  getLoomBackendStatus,
+  restartLoomBackend,
+  connectWorkspace,
+  setWorkspaceLocalStorage,
   getServerConfig,
   getSession,
   getSessionHistory,
@@ -162,21 +166,57 @@ import { activeIntentHeading, intentRelation, type IntentRelation } from "./inte
 import { layoutOrbit } from "./orbit-layout";
 import { inspectorEmptyText, showModelCatalog } from "./inspector-state";
 import { listen } from "@tauri-apps/api/event";
+import { collectLocalStorage, hydrate, installMirror } from "./workspace-sync";
+import { BACKEND_STATUS_EVENT, backendOfflinePill, backendOwnerNote, backendWantsRetry, type LoomBackendStatus } from "./backend-status";
 import { applyCodeTheme, createCodeEditor, languageForPath, setCodeLanguage, type CodeEditor } from "./monaco";
 import type { Trace } from "./api";
-import { classifySpanError, focusGraph, inspectSpan, projectSpans, type SpanTab } from "./execution-graph";
+import { classifySpanError, focusGraph, initialSpanCollapse, inspectSpan, projectSpans, type SpanTab } from "./execution-graph";
 import { createExecutionGraph, renderInspectorTabs } from "./execution-graph-view";
 import { installTrajectoryView } from "./trajectory-view";
-import { installTraceBrowser } from "./trace-browser";
+import { installTraceBrowser, liveTraceRootOnly } from "./trace-browser";
+import { recordedUserRequest } from "./recorded-prompt";
 import { createKnowledgeGraph } from "./knowledge-graph-view";
 import { sessionCostTotal, sessionLabel } from "./session-conversation";
-import { installLocalProjects } from "./local-projects";
+import { activeLocalProjectName, installLocalProjects } from "./local-projects";
 import type { ImportedTrace } from "./api";
-import { getHawkRecordedSession, importedTraceOverview, importedTraceProject, listHawkRecordedSessions, listImportedTraces, lookupSessionLineage, persistImportedTraceArchive } from "./api";
+import { getHawkRecordedSession, importedTraceOverview, importedTraceProject, listHawkRecordedSessions, listImportedTraces, lookupSessionLineage } from "./api";
 
 let traceDialogGeneration = 0;
 let trajectoryView: ReturnType<typeof installTrajectoryView> | undefined;
 let traceBrowser: ReturnType<typeof installTraceBrowser> | undefined;
+/**
+ * Graph is the only recorded-execution destination. Discovery is a temporary
+ * browser drawer; authenticated durable history is an alternate evidence layer.
+ * No extra workspace mode or new backend is introduced.
+ */
+function closeGraphCompanion() {
+  const browser = document.getElementById("graph-browser");
+  const history = document.getElementById("graph-history");
+  const graph = document.getElementById("knowledge-content");
+  if (browser) browser.hidden = true;
+  if (history) history.hidden = true;
+  if (graph) graph.hidden = false;
+  trajectoryView?.stop();
+}
+function openGraphCompanion(which: "browse" | "history") {
+  if (mode !== "knowledge") setMode("knowledge");
+  knowledge?.showGraph();
+  closeGraphCompanion();
+  const browser = document.getElementById("graph-browser");
+  const history = document.getElementById("graph-history");
+  const graph = document.getElementById("knowledge-content");
+  if (browser) browser.hidden = which !== "browse";
+  if (history) history.hidden = which !== "history";
+  if (graph) graph.hidden = which === "history";
+  if (which === "browse") {
+    traceBrowser?.start();
+    document.getElementById("graph-trace-id")?.focus();
+  } else {
+    const project = (document.getElementById("trajectory-project") as HTMLInputElement | null)?.value.trim() || "loom";
+    void trajectoryView?.start(project);
+    document.getElementById("graph-history-close")?.focus();
+  }
+}
 /** Knowledge → Graph: notes plus recorded agents, sessions and imported traces. */
 const knowledgeGraph = createKnowledgeGraph({
   loadSessions: () => listSessions(),
@@ -184,13 +224,14 @@ const knowledgeGraph = createKnowledgeGraph({
   loadProject: (scope, offset) => importedTraceProject(scope, offset),
   listTraces: (query) => listImportedTraces(query),
   getTrace: (traceId, source) => getTrace(traceId, source || undefined),
-  persistArchive: (sourceDir) => persistImportedTraceArchive(sourceDir),
   loadHistory: (sessionId) => getSessionHistory(sessionId),
   loadHawkSessions: () => listHawkRecordedSessions(),
   loadHawkSession: (sessionId) => getHawkRecordedSession(sessionId),
   lookupLineage: (sessionIds) => lookupSessionLineage(sessionIds),
   openNote: (id) => { void knowledge?.openNote(id); },
   showTraceInspector: () => { if (mode === "knowledge") openRight("trace"); },
+  browseTraces: () => openGraphCompanion("browse"),
+  browseDurableHistory: () => openGraphCompanion("history"),
   setTraceInspector: (panel) => {
     const target = document.getElementById("inspector-trace");
     if (!target) return;
@@ -208,7 +249,7 @@ const knowledgeGraph = createKnowledgeGraph({
 // State
 // ---------------------------------------------------------------------------
 
-type Mode = "code" | "experiment" | "work" | "agents" | "artifacts" | "spatial" | "knowledge" | "feed" | "executions";
+type Mode = "code" | "experiment" | "work" | "agents" | "artifacts" | "spatial" | "knowledge" | "feed";
 
 type NoteKind = "design" | "scratch";
 type RightTab = "context" | "conversation" | "trace";
@@ -288,6 +329,32 @@ let loomReconnecting = false;
 /** False until the first status probe resolves; the UI shows a neutral
     "Checking Loom…" state instead of flashing "offline" meanwhile. */
 let loomStatusKnown = false;
+// The supervised local backend (backend.rs): starting / ready / degraded /
+// stopped. Refines the pill's offline copy; null outside Tauri.
+let backendStatus: LoomBackendStatus | null = null;
+// Desktop's data (work, intents, experiments, projects, durable
+// localStorage) lives in the backend's loom.db; init connects first.
+let workspaceConnected = false;
+let workspaceError = "";
+let workspaceNotesError = "";
+
+/** Import the legacy local data once and load it from loom.db, before
+    anything reads it. localStorage stays as a cache the backend mirrors. */
+async function connectWorkspaceAtStartup(): Promise<void> {
+  const text = document.getElementById("loom-status-text");
+  if (text) text.textContent = "Loading your work from Loom…";
+  try {
+    const report = await connectWorkspace(collectLocalStorage(localStorage));
+    hydrate(localStorage, report.local_storage);
+    installMirror(localStorage, (key, value) => setWorkspaceLocalStorage(key, value));
+    workspaceConnected = true;
+    workspaceError = "";
+    if (report.notes_error) workspaceNotesError = report.notes_error;
+  } catch (err) {
+    workspaceError = err instanceof Error ? err.message : String(err);
+    console.error("Could not load your work from Loom:", workspaceError);
+  }
+}
 let attentionItems: AttentionItem[] = [];
 let sessions: Session[] = [];
 let selectedSessionId: string | null = null;
@@ -5479,8 +5546,15 @@ async function mountTraceExplorer(body: HTMLElement, traceId: string, source: st
     ["Session", trace.session_id || "(none)"],
     ["Span time sum", typeof trace.total_duration_ms === "number" ? `${trace.total_duration_ms} ms` : "not recorded"],
     ["Spans", String(trace.spans?.length ?? 0)],
-    ["Read from", source ? `${source} (trace source)` : "Connected Loom"],
+    ["Read from", trace.read_from || (source ? `${source} (trace source)` : "Connected Loom")],
   ];
+  // A live trace that arrived with only its root span is an incomplete
+  // record, not a complete execution: name it here so it is never read as
+  // a full execution. A stored live capture keeps showing it until a
+  // re-capture stores more spans.
+  if (liveTraceRootOnly(trace, source)) {
+    rows.push(["Trace completeness", "Incomplete — only the root span was returned; no child spans were recorded for this execution."]);
+  }
   for (const [label, value] of rows) {
     const dt = document.createElement("dt");
     dt.textContent = label;
@@ -5516,14 +5590,21 @@ async function mountTraceExplorer(body: HTMLElement, traceId: string, source: st
 
   const spans = [...(trace.spans ?? [])];
   if (trace.root_span && !spans.some((s) => s.id === trace.root_span!.id)) spans.unshift(trace.root_span);
-  let collapsed = new Set<string>();
+  // Show roots and their immediate children on entry. Deeper branches are
+  // disclosed explicitly, rather than opening an unreadable full tree.
+  let collapsed = initialSpanCollapse(trace);
   let selected: string | null = null;
   let focus: string | null = null;
   let tab: SpanTab = "Summary";
   let refit = true;
   const SPAN_TABS: readonly SpanTab[] = ["Summary", "Attributes", "Timing", "Raw"];
   const graph = createExecutionGraph(host, {
-    onSelect(id) { selected = id; tab = "Summary"; draw(); },
+    onSelect(id) {
+      selected = id; tab = "Summary";
+      // A selected folded node reveals its immediate children in one step.
+      collapsed.delete(id);
+      draw();
+    },
     onToggle(id) { collapsed.has(id) ? collapsed.delete(id) : collapsed.add(id); draw(); },
     onToggleAll(collapse) {
       collapsed = collapse ? new Set(projectSpans(trace).nodes.filter((n) => n.descendants > 0).map((n) => n.id)) : new Set();
@@ -5534,7 +5615,10 @@ async function mountTraceExplorer(body: HTMLElement, traceId: string, source: st
   function draw() {
     const model = projectSpans(trace, collapsed);
     if (focus && !model.nodes.some((n) => n.id === focus)) focus = null;
-    graph.update(focusGraph(model, focus), selected, { refit });
+    graph.update(focusGraph(model, focus), selected, {
+      refit,
+      ...(model.duplicates.length ? { note: `${model.duplicates.length} duplicate span ID${model.duplicates.length === 1 ? "" : "s"} (first occurrence shown): ${model.duplicates.slice(0, 3).join(", ")}${model.duplicates.length > 3 ? "…" : ""}` } : {}),
+    });
     refit = false;
     const span = spans.find((s) => s.id === selected);
     focusBtn.hidden = !span;
@@ -6316,6 +6400,9 @@ function buildChatContext(owner = captureExecutionOwner()): Record<string, strin
   }
   if (selectedSessionId) context.session_id = selectedSessionId;
   if (selectedAgentId) context.agent_id = selectedAgentId;
+  // Loom files this request's trace under the active project.
+  const project = activeLocalProjectName();
+  if (project) context.project = project;
   return Object.keys(context).length > 0 ? context : undefined;
 }
 
@@ -6419,6 +6506,7 @@ function addChatMessage(
     traceBtn.textContent = "View trace ›";
     traceBtn.addEventListener("click", () => { void openTraceDialog(reply.trace_id as string); });
     msg.append(traceBtn);
+    if (live) knowledgeGraph.tracesChanged();
   }
 
   if (who === "loom" && live) {
@@ -6473,6 +6561,10 @@ interface StreamReplyState {
   runId: string;
   /** The turn's cost from the completion event (USD); null = unknown. */
   costUsd: number | null;
+  /** The turn's trace ID from the completion event (loom.proto
+      WeaveProgress.trace_id, field 25); null when the server recorded no
+      trace for the turn — the mirror of the unary path's reply.trace_id. */
+  traceId: string | null;
   finished: boolean;
   /** True once this stream has triggered the chat-panel expansion. */
   expanded: boolean;
@@ -6489,6 +6581,16 @@ function scrollChat() {
 function renderChatControls() {
   const stop = $("#chat-stop") as HTMLButtonElement | null;
   if (stop) stop.hidden = !(chatInFlight > 0 && activeStreamId !== null);
+}
+
+/** The trace ID carried by one WeaveProgress event, if any. The SSE wire
+    is snake_case (`trace_id`); a camelCase `traceId` is accepted only as
+    a defensive alias. Blank values are not a trace — the server sends an
+    empty trace_id on intermediate events. */
+function streamTraceId(e: LoomStreamEvent["event"] & object): string | null {
+  const raw = (e as { trace_id?: unknown; traceId?: unknown }).trace_id
+    ?? (e as { traceId?: unknown }).traceId;
+  return typeof raw === "string" && raw.trim() ? raw.trim() : null;
 }
 
 /** A streamed weave's progress: partial tokens, tool lifecycle, and
@@ -6520,6 +6622,15 @@ function handleStreamEvent(p: LoomStreamEvent) {
     const cost = (e as { cost?: { total_cost_usd?: number } }).cost?.total_cost_usd;
     if (typeof cost === "number" && st.costUsd === null) {
       st.costUsd = cost;
+    }
+    // The same completion event carries the turn's trace ID
+    // (WeaveProgress.trace_id, set on COMPLETED and FAILED, empty on
+    // intermediate events). First non-empty observation wins, mirroring
+    // the unary path's reply.trace_id; a turn with no tracer stays null
+    // instead of inventing an ID.
+    if (st.traceId === null) {
+      const traceId = streamTraceId(e);
+      if (traceId) st.traceId = traceId;
     }
     if (e.is_tool_started || e.is_tool_completed) {
       renderToolLine(st, e);
@@ -6816,6 +6927,7 @@ function finishStream(
       costUsd: st.costUsd,
       costSource: st.costUsd === null ? undefined : "weave completion event",
       sessionId: st.sessionId,
+      traceId: st.traceId,
     });
     setSphereState("idle");
     return;
@@ -6870,6 +6982,7 @@ function finishStream(
         costUsd: st.costUsd,
         costSource: st.costUsd === null ? undefined : "weave completion event",
         sessionId: st.sessionId,
+        traceId: st.traceId,
       });
       setSphereState("error");
       return;
@@ -6888,6 +7001,7 @@ function finishStream(
       costUsd: st.costUsd,
       costSource: st.costUsd === null ? undefined : "weave completion event",
       sessionId: st.sessionId,
+      traceId: st.traceId,
     });
     setSphereState("error");
     // Return the failed text to the composer so it survives a close —
@@ -6918,7 +7032,21 @@ function finishStream(
       costUsd: st.costUsd,
       costSource: st.costUsd === null ? undefined : "weave completion event",
       sessionId: st.sessionId,
+      traceId: st.traceId,
     });
+    // A streamed turn links to its live trace exactly like the unary
+    // path's "View trace ›" button (addChatMessage): the trace ID came
+    // from the completion event, so the button opens that turn's trace.
+    if (st.traceId) {
+      const traceBtn = document.createElement("button");
+      traceBtn.type = "button";
+      traceBtn.className = "chat-trace";
+      traceBtn.textContent = "View trace ›";
+      const traceId = st.traceId;
+      traceBtn.addEventListener("click", () => { void openTraceDialog(traceId); });
+      st.msg.append(traceBtn);
+      knowledgeGraph.tracesChanged();
+    }
     if (st.sessionId && !sessions.some((s) => s.id === st.sessionId)) {
       await refreshSessions();
     }
@@ -7164,6 +7292,7 @@ async function sendChat(text: string) {
     startedAt,
     runId,
     costUsd: null,
+    traceId: null,
     finished: false,
     expanded: false,
   };
@@ -7754,7 +7883,11 @@ function loadChatForWork(workId: string | null, sessionId: string | null) {
   const key = workId ?? UNASSIGNED_KEY;
   const cached = chatCache.get(key);
   if (cached && cached.length > 0) {
+    // Cache-first: show the cached copy now, then replace it with the
+    // selected session's recorded history once that fetch succeeds. Without
+    // the fetch, picking another session kept showing this work's last chat.
     renderChatMessages(cached);
+    if (sessionId) void loadChatHistory(sessionId, workId);
     return;
   }
   if (sessionId) {
@@ -7771,9 +7904,11 @@ async function loadChatHistory(sessionId: string, workId: string | null) {
   try {
     const messages = await getSessionHistory(sessionId);
     setLoomReachable(true);
+    // The selection moved on while this was loading: leave the log alone.
+    if (selectedSessionId !== sessionId) return;
     const msgs: CachedChatMsg[] = messages.flatMap((m) =>
       m.content && m.content.trim()
-        ? [{ who: m.role === "user" ? "user" : "loom", text: m.content }]
+        ? [m.role === "user" ? { who: "user", text: recordedUserRequest(m.content) } : { who: "loom", text: m.content }]
         : [],
     );
     if (workId) {
@@ -8688,7 +8823,6 @@ const ALL_VIEWS: Mode[] = [
   "artifacts",
   "knowledge",
   "feed",
-  "executions",
 ];
 
 // The workspace destinations offered from the View menu. Spatial leads so
@@ -8718,7 +8852,7 @@ function layoutOrbitalNav() {
   nav.dataset.orbit = orbit.fits ? "ring" : "clamped";
 }
 
-const VIEW_MENU_MODES = ["spatial", "code", "experiment", "work", "agents", "knowledge", "executions"] as const;
+const VIEW_MENU_MODES = ["spatial", "code", "experiment", "work", "agents", "knowledge"] as const;
 
 let appMenu: ReturnType<typeof installAppMenu> | null = null;
 
@@ -8854,13 +8988,31 @@ function currentLoomState(): SphereState {
     document.querySelector<HTMLInputElement>("#chat-text")?.value ?? "", sphereState === "completed");
 }
 
+/** A supervisor update: re-probe the gateway when the backend comes up or
+    goes away, so the pill and the views follow the backend's lifecycle. */
+function applyBackendStatus(next: LoomBackendStatus) {
+  const was = backendStatus?.phase;
+  backendStatus = next;
+  // Startup could not reach the backend: now that it is up, start over so
+  // every view loads from loom.db.
+  if (next.phase === "ready" && isTauri && !workspaceConnected && workspaceError) {
+    location.reload();
+    return;
+  }
+  if (next.phase !== was && (next.phase === "ready" || loomReachable)) {
+    void getLoomStatus().then((s) => setLoomReachable(s.online, s.detail));
+  }
+  renderStatusPill();
+}
+
 function renderStatusPill() {
   const pill = $("#loom-status");
   const text = $("#loom-status-text");
+  const backendPill = loomReachable ? null : backendOfflinePill(backendStatus);
   if (!loomStatusKnown) {
-    text.textContent = "Checking Loom…";
+    text.textContent = backendPill?.text ?? "Checking Loom…";
     pill.classList.remove("live");
-    pill.title = "Checking whether the Loom server answers on localhost:5006.";
+    pill.title = backendPill?.title ?? "Checking whether the Loom server answers on localhost:5006.";
   } else if (loomReconnecting) {
     text.textContent = "Reconnecting…";
     pill.classList.remove("live");
@@ -8887,12 +9039,18 @@ function renderStatusPill() {
     pill.classList.remove("live");
     pill.title =
       "Loom refused the connection (HTTP 401). The server requires auth: set LOOM_SERVER_TOKEN and restart the IDE.";
+  } else if (backendPill) {
+    text.textContent = backendPill.text;
+    pill.classList.remove("live");
+    pill.title = backendPill.title;
   } else {
     text.textContent = "Loom offline";
     pill.classList.remove("live");
     pill.title =
       "The Loom server is not reachable at localhost:5006. Start the server to connect.";
   }
+  const owner = loomReachable ? backendOwnerNote(backendStatus) : "";
+  if (owner) pill.title += ` ${owner}`;
   const state = currentLoomState();
   pill.title += ` ${CAPTIONS[state]}`;
   pill.dataset.state = state;
@@ -8907,7 +9065,7 @@ function setMode(next: Mode) {
     closeMenus();
     return;
   }
-  const previousMode = mode;
+  if (mode === "knowledge" && next !== "knowledge") closeGraphCompanion();
   if (document.body.classList.contains("left-open")) closeLeftDrawer(false);
   if (mode === "spatial") spatialPane = { tab: rightTab, open: rightOpen };
   else otherPane = { tab: rightTab, open: rightOpen };
@@ -8925,9 +9083,6 @@ function setMode(next: Mode) {
   const search = document.querySelector<HTMLElement>(".search-wrap");
   if (search) $(next === "knowledge" ? "#knowledge-search-slot" : "#work-search-slot").append(search);
   if (next === "knowledge" || next === "spatial") { void knowledge?.refresh(); }
-  if (previousMode === "executions") trajectoryView?.stop();
-  if (next === "executions") traceBrowser?.start();
-  if (next === "executions") void trajectoryView?.start(($("#trajectory-project") as HTMLInputElement).value.trim());
   for (const id of ALL_VIEWS) {
     const el = document.getElementById(`view-${id}`);
     if (el) el.hidden = id !== next;
@@ -9096,6 +9251,7 @@ function initCodeEditor() {
 // ---------------------------------------------------------------------------
 
 async function init() {
+  if (isTauri) await connectWorkspaceAtStartup();
   loadLayers();
   installLocalProjects(document.getElementById("local-project-controls")!);
   applyLayerClasses();
@@ -9112,6 +9268,8 @@ async function init() {
   // Chat starts empty, with a short hint. A draft typed earlier is
   // restored, so closing the panel never loses an unsent message.
   showChatHint();
+  if (workspaceError) addChatError(`Your work could not be loaded from Loom, so changes will not be saved yet: ${workspaceError}`);
+  if (workspaceNotesError) addChatError(`Your existing Knowledge notes could not be imported into Loom (they are untouched on disk): ${workspaceNotesError}`);
   restoreChatDraft();
   renderStatusPill();
   $("#chat-text").addEventListener("input", saveChatDraft);
@@ -9147,6 +9305,10 @@ async function init() {
     await listen<StreamEnvelope<unknown>>("loom-skills", (event) => {
       handleSkillImportEvent(event.payload);
     });
+    await listen<LoomBackendStatus>(BACKEND_STATUS_EVENT, (event) => {
+      applyBackendStatus(event.payload);
+    });
+    void getLoomBackendStatus().then((s) => { if (s) applyBackendStatus(s); }).catch(() => {});
   }
   const stopBtn = $("#chat-stop") as HTMLButtonElement | null;
   if (stopBtn) stopBtn.addEventListener("click", () => {
@@ -9166,7 +9328,7 @@ async function init() {
   knowledge = installKnowledge(() => setMode("knowledge"), (count, failed) => { pendingKnowledge = count; knowledgeFailed = failed; renderStatusPill(); }, refreshSpatialVault, (container) => { knowledgeEvidenceHost = container; renderEvidence(); }, (skillName) => {
     const owner = captureExecutionOwner();
     return trackUnaryExecution(owner, "Skill classification", () => classifySkill(skillName, owner.workId, owner.intentId));
-  }, (parent, notes, edges) => knowledgeGraph.render(parent, notes, edges));
+  }, (parent, notes, edges) => knowledgeGraph.render(parent, notes, edges), () => closeGraphCompanion());
   installSpatialWorkbench((object) => {
     switch (object) {
       case "Overview": setMode("spatial"); break;
@@ -9571,6 +9733,9 @@ async function init() {
 
   // The header pill is also the re-check control: click to probe again.
   $("#loom-status").addEventListener("click", () => {
+    if (backendWantsRetry(backendStatus)) {
+      void restartLoomBackend().then(applyBackendStatus).catch(() => {});
+    }
     void getLoomStatus().then((s) => setLoomReachable(s.online, s.detail));
   });
   $("#session-delete").addEventListener("click", () => { void deleteSelectedSession(); });
@@ -9578,18 +9743,22 @@ async function init() {
   initAgentsView();
   initFeedView();
   trajectoryView = installTrajectoryView();
-  // Executions opens traces on Knowledge → Graph, in place; the chat reply button keeps its dialog.
+  // Both discovery and native durable trajectories belong to Knowledge → Graph.
+  // Preserve exact IDs and trace source; do not create an inferred graph link.
   const openOnGraph = (id: string, source: string, recorded?: ImportedTrace) => {
-    knowledgeGraph.openRecordedTrace(id, source, recorded);
+    closeGraphCompanion();
     if (knowledge?.showGraph) knowledge.showGraph(); else setMode("knowledge");
+    knowledgeGraph.openRecordedTrace(id, source, recorded);
     openRight("trace");
   };
   traceBrowser = installTraceBrowser(openOnGraph);
-  $("#executions-trace-form").addEventListener("submit", (ev) => {
+  $("#graph-trace-form").addEventListener("submit", (ev) => {
     ev.preventDefault();
-    const id = ($("#executions-trace-id") as HTMLInputElement).value.trim();
+    const id = ($("#graph-trace-id") as HTMLInputElement).value.trim();
     if (id) openOnGraph(id, traceBrowser?.source() ?? "");
   });
+  $("#graph-browser-close").addEventListener("click", closeGraphCompanion);
+  $("#graph-history-close").addEventListener("click", closeGraphCompanion);
 
   // Continuous re-probe while offline (§2.2.3): the connection state
   // revalidates itself every 10 s instead of staying stale. The one-shot
