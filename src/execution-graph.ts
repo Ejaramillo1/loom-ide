@@ -170,9 +170,21 @@ export function projectTrajectory(events: TraceEvent[], meta: TraceMeta | undefi
 export function focusGraph(graph: ExecGraph, id: string | null): ExecGraph {
   if (!id || !graph.nodes.some((n) => n.id === id)) return graph;
   const keep = new Set([id]);
-  for (const e of graph.edges) {
-    if (e.from === id) keep.add(e.to);
-    if (e.to === id) keep.add(e.from);
+  if (graph.axis === "time") {
+    // Focus retains the full recorded ancestor path plus immediate children.
+    // A one-hop projection could hide the root of a deeply nested span.
+    const byId = new Map(graph.nodes.map((n) => [n.id, n]));
+    let current = byId.get(id)?.parent;
+    while (current && !keep.has(current) && byId.has(current)) {
+      keep.add(current);
+      current = byId.get(current)?.parent;
+    }
+    for (const e of graph.edges) if (e.from === id) keep.add(e.to);
+  } else {
+    for (const e of graph.edges) {
+      if (e.from === id) keep.add(e.to);
+      if (e.to === id) keep.add(e.from);
+    }
   }
   return {
     ...graph,
