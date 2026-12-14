@@ -15,6 +15,9 @@ export interface ExecNode {
   start: number;
   end: number;
   parent?: string;
+  /** Unresolved recorded parent: never fabricate a connection. */
+  parentIssue?: "missing" | "self" | "cycle";
+  recordedParent?: string;
   /** Source record ids this node stands for. */
   records: string[];
   /** Descendant count; a node with any can be collapsed. */
@@ -30,6 +33,8 @@ export interface ExecGraph {
   axis: "time" | "sequence";
   nodes: ExecNode[];
   edges: ExecEdge[];
+  /** Span IDs recorded more than once in the trace; the first occurrence is drawn, later ones ignored. */
+  duplicates: string[];
   /** Collapsible groups (span subtrees or trajectory turns). */
   groups: { id: string; label: string; collapsed: boolean; count: number }[];
 }
@@ -41,7 +46,16 @@ export function projectSpans(trace: Trace, collapsed: ReadonlySet<string> = new 
   const all = [...(trace.spans ?? [])];
   if (trace.root_span && !all.some((s) => s.id === trace.root_span!.id)) all.unshift(trace.root_span);
   const byId = new Map<string, TraceSpan>();
-  for (const s of all) if (!byId.has(s.id)) byId.set(s.id, s);
+  const duplicateIds = new Set<string>();
+  for (const s of all) {
+    if (byId.has(s.id)) { duplicateIds.add(s.id); continue; }
+    byId.set(s.id, s);
+  }
+  const duplicates = [...duplicateIds];
+  // The server lists spans in recording order (GetTrace returns them
+  // unsorted); for equal start times that order is the only execution
+  // evidence, so ties keep it instead of sorting by span ID.
+  const recordedIndex = new Map([...byId.keys()].map((id, i) => [id, i]));
   const parentOf = (s: TraceSpan): string | undefined => {
     if (!s.parent_id || s.parent_id === s.id || !byId.has(s.parent_id)) return undefined;
     const seen = new Set([s.id]);
@@ -57,7 +71,7 @@ export function projectSpans(trace: Trace, collapsed: ReadonlySet<string> = new 
     const p = parentOf(s);
     children.set(p, [...(children.get(p) ?? []), s]);
   }
-  const order = (a: TraceSpan, b: TraceSpan) => a.start_time_us - b.start_time_us || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+  const order = (a: TraceSpan, b: TraceSpan) => a.start_time_us - b.start_time_us || (recordedIndex.get(a.id)! - recordedIndex.get(b.id)!);
   for (const list of children.values()) list.sort(order);
   const t0 = Math.min(...[...byId.values()].map((s) => s.start_time_us));
   const count = (id: string): number => (children.get(id) ?? []).reduce((n, c) => n + 1 + count(c.id), 0);
@@ -69,6 +83,8 @@ export function projectSpans(trace: Trace, collapsed: ReadonlySet<string> = new 
     nodes.push({
       id: s.id, label: s.name || "(unnamed span)", kind: failed(s.status) ? "error" : "span",
       start, end: Math.max(start, (s.end_time_us ?? s.start_time_us) - t0), parent,
+      recordedParent: s.parent_id || undefined,
+      parentIssue: parent || !s.parent_id ? undefined : s.parent_id === s.id ? "self" : byId.has(s.parent_id) ? "cycle" : "missing",
       records: [s.id], descendants, collapsed: isCollapsed, inherited: false, status: s.status,
     });
     if (parent) edges.push({ from: parent, to: s.id, kind: "child" });
@@ -76,7 +92,14 @@ export function projectSpans(trace: Trace, collapsed: ReadonlySet<string> = new 
     if (!isCollapsed) for (const c of children.get(s.id) ?? []) visit(c, s.id);
   };
   for (const root of children.get(undefined) ?? []) visit(root);
-  return { axis: "time", nodes, edges, groups };
+  return { axis: "time", nodes, edges, duplicates, groups };
+}
+
+/** Start with roots and one level of their children; preserve disconnected roots. */
+export function initialSpanCollapse(trace: Trace): Set<string> {
+  return new Set(projectSpans(trace).nodes
+    .filter((n) => n.parent !== undefined && n.descendants > 0)
+    .map((n) => n.id));
 }
 
 const dataOf = (e: TraceEvent): Record<string, unknown> => {
@@ -145,16 +168,30 @@ export function projectTrajectory(events: TraceEvent[], meta: TraceMeta | undefi
     i = j;
   }
   const edges: ExecEdge[] = nodes.slice(1).map((n, i) => ({ from: nodes[i].id, to: n.id, kind: "sequence" as const }));
-  return { axis: "sequence", nodes, edges, groups };
+  // Trajectory events are deduped by event ID in mergeEvents (with a
+  // conflict error on differing content), so no span-ID duplicates apply.
+  return { axis: "sequence", nodes, edges, duplicates: [], groups };
 }
 
 /** Knowledge-style progressive focus: the node plus its one-hop neighbours. */
 export function focusGraph(graph: ExecGraph, id: string | null): ExecGraph {
   if (!id || !graph.nodes.some((n) => n.id === id)) return graph;
   const keep = new Set([id]);
-  for (const e of graph.edges) {
-    if (e.from === id) keep.add(e.to);
-    if (e.to === id) keep.add(e.from);
+  if (graph.axis === "time") {
+    // Focus retains the full recorded ancestor path plus immediate children.
+    // A one-hop projection could hide the root of a deeply nested span.
+    const byId = new Map(graph.nodes.map((n) => [n.id, n]));
+    let current = byId.get(id)?.parent;
+    while (current && !keep.has(current) && byId.has(current)) {
+      keep.add(current);
+      current = byId.get(current)?.parent;
+    }
+    for (const e of graph.edges) if (e.from === id) keep.add(e.to);
+  } else {
+    for (const e of graph.edges) {
+      if (e.from === id) keep.add(e.to);
+      if (e.to === id) keep.add(e.from);
+    }
   }
   return {
     ...graph,
@@ -169,11 +206,54 @@ export interface GraphLayout { placed: PlacedNode[]; width: number; height: numb
 export const NODE_H = 34, ROW_GAP = 18, NODE_MIN_W = 132, PAD = 24;
 
 /**
+ * Trace-only hierarchy: graph depth is established exclusively by recorded
+ * parent links, never by timestamps. Leaf slots follow the recording order
+ * preserved by projectSpans; parents are centered over their visible children.
+ * Disconnected roots remain independent with no fabricated joining edges.
+ */
+export function layoutSpanHierarchy(graph: ExecGraph): GraphLayout {
+  const COL = 224, LEAF = 56, NODE_W = 194, LEFT = 30, TOP = 18;
+  const children = new Map<string, ExecNode[]>();
+  const ids = new Set(graph.nodes.map((n) => n.id));
+  const roots: ExecNode[] = [];
+  for (const n of graph.nodes) {
+    if (n.parent && ids.has(n.parent)) {
+      const siblings = children.get(n.parent) ?? [];
+      siblings.push(n);
+      children.set(n.parent, siblings);
+    } else roots.push(n);
+  }
+  const placed: PlacedNode[] = [];
+  const visiting = new Set<string>();
+  let leaf = 0, maxDepth = 0;
+  const walk = (n: ExecNode, depth: number): number => {
+    // Defensive only: malformed graph projection must not hang the UI.
+    if (visiting.has(n.id)) return TOP + leaf++ * LEAF;
+    visiting.add(n.id);
+    maxDepth = Math.max(maxDepth, depth);
+    const kids = children.get(n.id) ?? [];
+    const childYs = kids.map((c) => walk(c, depth + 1));
+    const y = childYs.length ? (childYs[0] + childYs[childYs.length - 1]) / 2 : TOP + leaf++ * LEAF;
+    placed.push({ node: n, x: LEFT + depth * COL, y, w: NODE_W, row: Math.round((y - TOP) / LEAF) });
+    visiting.delete(n.id);
+    return y;
+  };
+  for (const root of roots) walk(root, 0);
+  return {
+    placed,
+    width: LEFT * 2 + maxDepth * COL + NODE_W,
+    height: TOP * 2 + Math.max(leaf, 1) * LEAF,
+    pxPerUnit: 0, // no time axis exists in a parent/child view
+  };
+}
+
+/**
  * Chronological lane packing. x follows the axis; each node takes the first
  * row at or below its parent's next row where it overlaps nothing, so
  * concurrent work lands in separate lanes and sequential work shares one.
  */
 export function layoutGraph(graph: ExecGraph, targetWidth = 900): GraphLayout {
+  if (graph.axis === "time") return layoutSpanHierarchy(graph);
   const extent = Math.max(1, ...graph.nodes.map((n) => n.end));
   const pxPerUnit = graph.axis === "sequence" ? NODE_MIN_W + 12 : Math.max(targetWidth - PAD * 2, 200) / extent;
   const rows: [number, number][][] = [];
@@ -235,13 +315,29 @@ export function inspectSpan(span: TraceSpan, trace: Trace, tab: SpanTab): string
     const end = span.end_time_us === 0 ? "\nEnd time recorded as 0 µs (Unix epoch); no duration is derived from it." : "";
     return `Started ${((span.start_time_us - t0) / 1000).toFixed(3)} ms after the trace began.${end}\nRecorded duration: ${dur}.`;
   }
-  const parent = trace.spans?.find((s) => s.id === span.parent_id);
-  const kids = trace.spans?.filter((s) => s.parent_id === span.id).length ?? 0;
+  const byId = new Map((trace.spans ?? []).map((s) => [s.id, s]));
+  const parent = span.parent_id ? byId.get(span.parent_id) : undefined;
+  // A span is not its own parent or child: a self-reference is recorded
+  // data, but it is not a relationship. Children also exclude spans that
+  // are ancestors of this one — the same cycle the Relationships section
+  // refuses to draw — so this count agrees with that list.
+  const isCycleChild = (child: TraceSpan): boolean => {
+    const seen = new Set<string>();
+    for (let current: TraceSpan | undefined = span; current && !seen.has(current.id); current = byId.get(current.parent_id)) {
+      if (current.id === child.id) return true;
+      seen.add(current.id);
+    }
+    return false;
+  };
+  const kids = (trace.spans ?? []).filter((s) => s.parent_id === span.id && s.id !== span.id && !isCycleChild(s)).length;
   return [
     span.name || "(unnamed span)",
     `Status: ${span.status || "unknown"}`,
     `Span ${span.id}`,
-    span.parent_id ? `Parent: ${parent ? parent.name : `${span.parent_id} (not in this trace)`}` : "Root span",
+    !span.parent_id ? "Root span"
+      : span.parent_id === span.id ? "Parent: self-reference (not a recorded parent)"
+      : parent ? `Parent: ${parent.name}`
+      : `Parent: ${span.parent_id} (not in this trace)`,
     `${kids} direct child span${kids === 1 ? "" : "s"}`,
   ].join("\n");
 }

@@ -1,9 +1,8 @@
-// Executions → imported trace browser.
+// Graph companion → stored trace discovery.
 //
-// Loom has no list-traces RPC. The list comes from a read-only index of the
-// local import export (src-tauri/src/trace_index.rs); each trace is opened
-// from a Loom server through get_trace, either the connected Loom or the
-// in-app trace source (loopback only, persisted locally).
+// main queries Loom's authoritative ~/.loom/loom.db through its
+// /v1/traces:query API (src-tauri/src/trace_index.rs). The existing
+// frontend DTO retains its historical name; Desktop no longer stores traces.
 
 import {
   listImportedTraces,
@@ -14,6 +13,7 @@ import {
   type Session,
   type Trace,
   type TraceFacet,
+  type TraceSpan,
 } from "./api";
 
 export const TRACE_SOURCE_KEY = "loom.traceSource";
@@ -78,11 +78,11 @@ export function linkSessions(sessions: Session[], recorded: TraceFacet[]): { ses
 }
 
 export function describeIndexError(message: string): { text: string; state: string } {
-  if (/needs the Tauri app/.test(message)) return { text: "Imported traces are read by the desktop app.", state: "desktop" };
-  if (/TRACE_INDEX_MISSING/.test(message)) {
-    return { text: "No imported traces on this machine. The list reads %LOCALAPPDATA%\\loom-trace-import\\traces.jsonl (or LOOM_TRACE_IMPORT_DIR).", state: "missing" };
+  if (/needs the Tauri app/.test(message)) return { text: "Stored traces are read by the desktop app.", state: "desktop" };
+  if (/Loom is unavailable|ECONNREFUSED/i.test(message)) {
+    return { text: "Stored traces live in the Loom backend's loom.db; it is not reachable yet.", state: "missing" };
   }
-  return { text: `Imported traces could not be read: ${message}`, state: "error" };
+  return { text: `Stored traces could not be read: ${message}`, state: "error" };
 }
 
 /**
@@ -90,6 +90,53 @@ export function describeIndexError(message: string): { text: string; state: stri
  * only. Empty fields stay absent (no level, no edge); `from` is the deepest
  * recorded level's node ID, or null when the trace has no recorded association.
  */
+/**
+ * The session a live trace ran in, from GetTrace (Trace.session_id, proto
+ * field 2, populated from the first span's session.id attribute). Blank
+ * means the server recorded no session for this trace — never fall back
+ * to another trace's session, and never to the session the IDE happened
+ * to have selected: a trace belongs to exactly the session its own
+ * record names, or to none. Callers use this to resolve an opened trace
+ * to its session when the imported index has no association for it.
+ */
+export function liveTraceSessionId(trace: Pick<Trace, "session_id"> | null | undefined): string | null {
+  const id = trace?.session_id?.trim();
+  return id ? id : null;
+}
+
+/**
+ * Whether a live trace arrived with only its root span recorded. The backend
+ * stores spans only when they complete, and the Weave/StreamWeave root span
+ * completes when the handler returns — after its children complete — so a
+ * live execution whose record holds only the root is an incomplete record:
+ * the children were never recorded (never started, dropped, or recorded
+ * under another trace ID; ChatGPT Desktop is investigating the backend
+ * side). A single root with no children is still a valid hierarchy (Step
+ * 4.1) — this fact names what the record holds, it does not add spans, guess
+ * children, or re-parent anything. A stored live capture keeps showing it
+ * until a re-capture stores more spans, so a capture never masquerades as
+ * complete. Imported traces are historical records, not backend returns,
+ * and are never flagged. `source` is the trace source the trace was opened
+ * with ("archive" for imported, an address or "" for the connected Loom);
+ * `read_from`, when present, is authoritative and wins over it.
+ */
+export function liveTraceRootOnly(
+  trace: Pick<Trace, "spans" | "root_span" | "read_from"> | null | undefined,
+  source?: string | null,
+): boolean {
+  if (!trace) return false;
+  const byId = new Map<string, TraceSpan>();
+  for (const s of trace.spans ?? []) if (s && !byId.has(s.id)) byId.set(s.id, s);
+  if (trace.root_span && !byId.has(trace.root_span.id)) byId.set(trace.root_span.id, trace.root_span);
+  if (byId.size !== 1) return false;
+  const [only] = [...byId.values()];
+  if (!only || only.parent_id) return false;
+  const from = trace.read_from ?? "";
+  if (/saved archive|\(JSONL\)/.test(from)) return false;
+  if (from) return true;
+  return source !== "archive";
+}
+
 export function recordedTraceScope(t: Pick<ImportedTrace, "project" | "agent" | "session"> | null | undefined) {
   const levels: { kind: "project" | "agent" | "session"; value: string }[] = [];
   for (const kind of ["project", "agent", "session"] as const) {
@@ -133,8 +180,6 @@ type Filters = { search: string; project: string; agent: string; session: string
 
 export function installTraceBrowser(openTrace: (traceId: string, source: string, recorded?: ImportedTrace) => void) {
   const el = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
-  const sourceInput = el<HTMLInputElement>("trace-source");
-  const sourceHint = el("trace-source-hint");
   const status = el("trace-browser-status");
   const rows = el("trace-browser-rows");
   const empty = el("trace-browser-empty");
@@ -147,11 +192,15 @@ export function installTraceBrowser(openTrace: (traceId: string, source: string,
   const active = el("trace-browser-active");
 
   const f: Filters = { search: "", project: "", agent: "", session: "", referencedOnly: false, offset: 0 };
-  let source = "";
-  try { source = localStorage.getItem(TRACE_SOURCE_KEY) ?? ""; } catch { /* storage unavailable */ }
-  const initial = normalizeTraceSource(source);
-  source = "addr" in initial ? initial.addr : "";
-  sourceInput.value = source;
+  // Graph owns source selection. Read its validated persisted value at the
+  // moment a trace is opened; the browser does not create a second selector.
+  const currentSource = () => {
+    try {
+      const norm = normalizeTraceSource(localStorage.getItem(TRACE_SOURCE_KEY) ?? "");
+      return "addr" in norm ? norm.addr : "";
+    } catch { return ""; }
+  };
+  let source = currentSource();
   let page: ImportedTracePage | null = null;
   let loomSessions: Session[] | null = null;
   let loomSessionsError = "";
@@ -214,7 +263,7 @@ export function installTraceBrowser(openTrace: (traceId: string, source: string,
     if (!page) return;
     rows.replaceChildren(...page.items.map((t) => row(t)));
     empty.hidden = page.items.length > 0;
-    empty.textContent = page.total_traces === 0 ? "The import file has no traces." : "No imported traces match these filters.";
+    empty.textContent = page.total_traces === 0 ? "The selected Loom trace store has no traces." : "No recorded traces match these filters.";
     const end = page.offset + page.items.length;
     range.textContent = page.matched ? `${(page.offset + 1).toLocaleString()}–${end.toLocaleString()} of ${page.matched.toLocaleString()}` : "0 of 0";
     prev.disabled = page.offset === 0;
@@ -231,7 +280,7 @@ export function installTraceBrowser(openTrace: (traceId: string, source: string,
 
   function row(t: ImportedTrace) {
     const tr = document.createElement("tr");
-    const open = () => openTrace(t.trace_id, source, t);
+    const open = () => openTrace(t.trace_id, currentSource(), t);
     const name = document.createElement("button");
     name.type = "button";
     name.className = "trace-row-open";
@@ -252,7 +301,7 @@ export function installTraceBrowser(openTrace: (traceId: string, source: string,
 
   async function load() {
     const gen = ++generation;
-    if (!page) say("Indexing imported traces (read-only, first load reads the whole export)…", "loading");
+    if (!page) say("Loading stored traces from the Loom backend…", "loading");
     try {
       const next = await listImportedTraces({
         search: f.search, project: f.project, agent: f.agent, session: f.session,
@@ -260,7 +309,7 @@ export function installTraceBrowser(openTrace: (traceId: string, source: string,
       });
       if (gen !== generation) return;
       page = next;
-      say(`Imported traces · ${next.total_traces.toLocaleString()} traces, ${next.total_spans.toLocaleString()} spans from ${next.source_path} (read-only index) · ${readsFrom()}`
+      say(`Stored traces · ${next.total_traces.toLocaleString()} traces, ${next.total_spans.toLocaleString()} spans in ${next.source_path} · ${readsFrom()}`
         + (next.skipped_lines ? ` · ${next.skipped_lines.toLocaleString()} unreadable lines skipped` : ""));
       renderGroups();
       renderRows();
@@ -271,7 +320,7 @@ export function installTraceBrowser(openTrace: (traceId: string, source: string,
       page = null;
       rows.replaceChildren();
       empty.hidden = false;
-      empty.textContent = "No imported traces to list. You can still open a trace by ID.";
+      empty.textContent = "No stored traces to list. You can still open a trace by ID.";
     }
   }
 
@@ -293,21 +342,6 @@ export function installTraceBrowser(openTrace: (traceId: string, source: string,
     void load();
   }
 
-  el("trace-source-form").addEventListener("submit", (ev) => {
-    ev.preventDefault();
-    const r = normalizeTraceSource(sourceInput.value);
-    if ("error" in r) {
-      sourceHint.textContent = r.error;
-      sourceHint.dataset.state = "error";
-      return;
-    }
-    source = r.addr;
-    sourceInput.value = source;
-    try { source ? localStorage.setItem(TRACE_SOURCE_KEY, source) : localStorage.removeItem(TRACE_SOURCE_KEY); } catch { /* storage unavailable */ }
-    sourceHint.textContent = source === "archive" ? "Traces open from the saved archive. Chat stays on the connected Loom." : source ? `Traces open from ${source}. Chat stays on the connected Loom.` : "Traces open from the connected Loom.";
-    sourceHint.dataset.state = "";
-    if (page) say(status.textContent!.replace(/ · opened from [^·]+/, ` · ${readsFrom()}`));
-  });
   search.addEventListener("input", () => {
     window.clearTimeout(debounce);
     debounce = window.setTimeout(() => setFilter({ search: search.value }), 250);
@@ -324,7 +358,6 @@ export function installTraceBrowser(openTrace: (traceId: string, source: string,
         const saved = normalizeTraceSource(localStorage.getItem(TRACE_SOURCE_KEY) ?? "");
         if ("addr" in saved && source !== saved.addr) {
           source = saved.addr;
-          sourceInput.value = source;
           if (started) void load();
         }
       } catch { /* storage unavailable */ }
@@ -333,6 +366,6 @@ export function installTraceBrowser(openTrace: (traceId: string, source: string,
       void load();
       void loadLoomSessions();
     },
-    source: () => source,
+    source: currentSource,
   };
 }
