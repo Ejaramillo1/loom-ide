@@ -4960,8 +4960,14 @@ button.trace-facet:hover { background: var(--surface2); }
 .kg-flow-edge.kg-rel { opacity: 1; }
 .kg-flow-edge.kg-dim { opacity: 0.12; }
 .kg-flow-node.kg-dim { opacity: 0.28; }
-.kg-flow-edge.kg-backdrop { opacity: 0.12; }
-.kg-flow-node.kg-backdrop { opacity: 0.22; pointer-events: none; }
+/* Keep *recorded* connections legible even before their branch is opened.
+   Layout-only order edges remain faint: they do not establish causality. */
+.kg-flow-edge.kg-backdrop { opacity: 0.18; }
+.kg-flow-edge.kg-backdrop[data-rel="contains"] { opacity: 0.58; }
+.kg-flow-edge.kg-backdrop[data-rel="data"],
+.kg-flow-edge.kg-backdrop[data-rel="membership"] { opacity: 0.40; }
+.kg-flow-edge.kg-backdrop[data-rel="order"] { opacity: 0.12; }
+.kg-flow-node.kg-backdrop { opacity: 0.52; pointer-events: none; }
 .kg-flow-node, .kg-flow-edge { transition: opacity 140ms ease-out; }
 @media (prefers-reduced-motion: reduce) { .kg-flow-node, .kg-flow-edge { transition: none; } }
 .kg-flow-end circle { fill: var(--panel); stroke: var(--muted); stroke-width: 1.25; }

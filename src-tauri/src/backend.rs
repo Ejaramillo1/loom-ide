@@ -1066,8 +1066,11 @@ mod tests {
     fn binary_found_on_path() {
         let exe = this_exe();
         let name = exe.file_name().unwrap().to_str().unwrap().to_string();
-        let path = std::env::join_paths([Path::new("Z:/missing"), exe.parent().unwrap()]).unwrap();
-        let got = resolve_binary(None, Some(Path::new("Z:/missing")), Some(path), &name).unwrap();
+        // A directory that does not exist, without ':' (the PATH separator on
+        // Unix, where join_paths rejects it).
+        let missing = exe.parent().unwrap().join("no-such-dir-for-loom-test");
+        let path = std::env::join_paths([missing.as_path(), exe.parent().unwrap()]).unwrap();
+        let got = resolve_binary(None, Some(&missing), Some(path), &name).unwrap();
         assert_eq!(got, exe.parent().unwrap().join(&name));
     }
 
