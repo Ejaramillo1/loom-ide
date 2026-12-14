@@ -1,9 +1,8 @@
 // Graph companion → stored trace discovery.
 //
-// Loom has no list-traces RPC. The list comes from a read-only index of the
-// local import export (src-tauri/src/trace_index.rs); each trace is opened
-// from a Loom server through get_trace, either the connected Loom or the
-// in-app trace source (loopback only, persisted locally).
+// main queries Loom's authoritative ~/.loom/loom.db through its
+// /v1/traces:query API (src-tauri/src/trace_index.rs). The existing
+// frontend DTO retains its historical name; Desktop no longer stores traces.
 
 import {
   listImportedTraces,
@@ -264,7 +263,7 @@ export function installTraceBrowser(openTrace: (traceId: string, source: string,
     if (!page) return;
     rows.replaceChildren(...page.items.map((t) => row(t)));
     empty.hidden = page.items.length > 0;
-    empty.textContent = page.total_traces === 0 ? "The import file has no traces." : "No imported traces match these filters.";
+    empty.textContent = page.total_traces === 0 ? "The selected Loom trace store has no traces." : "No recorded traces match these filters.";
     const end = page.offset + page.items.length;
     range.textContent = page.matched ? `${(page.offset + 1).toLocaleString()}–${end.toLocaleString()} of ${page.matched.toLocaleString()}` : "0 of 0";
     prev.disabled = page.offset === 0;
