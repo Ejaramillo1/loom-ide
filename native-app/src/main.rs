@@ -8,6 +8,7 @@ mod work;
 mod loom_adapter;
 mod loom_sync;
 mod mechanics;
+mod project;
 mod scene;
 mod visual;
 use adapter::{AgentAdapter, ContextPack};
@@ -2116,7 +2117,10 @@ fn main() -> eframe::Result<()> {
             if self_test.is_some() {
                 PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!("test-data/{}", new_id()))
             } else {
-                PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Research Vault")
+                // Resolve from the installed executable, never from the
+                // machine that compiled it (salvaged from the Craft
+                // Anything duplicate, 2 Dec 2026).
+                project::default_vault()
             }
         });
     let width = arg_value(&args, "--width")

@@ -128,3 +128,12 @@ first implementation left opaque. Saved tint IDs remain unchanged; they now
 change only the radial tint rather than replacing the photograph. Fresh or
 invalid preferences default to Sombrero Galaxy. This supersedes the initial
 opt-in presentation above.
+
+Visibility follow-up: the retained tints were too faint to see (a corner-only
+radial at 18% under the veil), and Charcoal had no rule of its own, so it
+showed the base purple glow. Each choice is now a distinct, full-field grade
+over the same photograph: Dusk, Moss and Night add a colour wash plus a corner
+glow, Charcoal swaps the veil for a heavier neutral grey, and Sombrero Galaxy
+stays untinted. Saved IDs and the default are unchanged. The menu labels now
+read **Overview background: …**, and each tooltip says the choice applies only to
+Overview, because View is global while the effect is Overview-only.

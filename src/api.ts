@@ -6,6 +6,8 @@
 // server is not reachable, the calls fail and the UI says so.
 
 import { invoke } from "@tauri-apps/api/core";
+import type { LoomBackendStatus } from "./backend-status";
+import type { FeedPage } from "./feed";
 
 /// The four autonomy levels, least to most permissive. Mirrors the backend.
 export const AUTONOMY_LEVELS: IntentAutonomy[] = [
@@ -144,6 +146,14 @@ export interface WeaveProgressEvent {
   message?: string;
   tool_name?: string;
   partial_content?: string;
+  /** Trace ID of the turn (loom.proto WeaveProgress.trace_id, field 25):
+      set on the terminal COMPLETED event and on the FAILED event, empty
+      on intermediate events and when no tracer recorded the turn. The SSE
+      wire is snake_case; `traceId` is accepted as a defensive alias only. */
+  trace_id?: string;
+  traceId?: string;
+  /** The turn's CostInfo on the completion event (snake_case on the wire). */
+  cost?: { total_cost_usd?: number };
   is_token_stream?: boolean;
   token_count?: number;
   is_tool_started?: boolean;
@@ -193,6 +203,8 @@ export interface Session {
   agent_name: string;
   updated_at: number;
   conversation_count: number;
+  /** Project ID recorded in Loom session metadata; not a Phoenix project identifier. */
+  project_id?: string | null;
 }
 
 export interface Agent {
@@ -220,7 +232,45 @@ export interface WorkspaceInfo {
 
 export interface HistoryMessage {
   role: string;
-  content: string;
+  /** null when Loom sent no content; "" is a recorded empty value. */
+  content: string | null;
+  /** Unix seconds; 0 or absent when Loom sent none. */
+  timestamp?: number;
+  /** Declared by loom.proto; Loom's history does not fill these in today. */
+  tool_calls?: HistoryToolCall[];
+  cost?: HistoryCost | null;
+}
+
+export interface HawkRecordedSession {
+  id: string;
+  updated_at: number | null;
+  messages: { role: string; content: string | null; timestamp: number | null }[];
+  tool_results: { tool_name: string; args_json: string | null; result: string | null; error: string | null; success: boolean | null; timestamp: number | null }[];
+}
+
+export async function listHawkRecordedSessions(): Promise<string[]> {
+  return invokeCmd<string[]>("hawk_recorded_sessions");
+}
+
+export async function getHawkRecordedSession(sessionId: string): Promise<HawkRecordedSession> {
+  return invokeCmd<HawkRecordedSession>("hawk_recorded_session", { sessionId });
+}
+
+export interface HistoryToolCall {
+  name: string;
+  args_json: string;
+  /** null when Loom reported no result; "" when it recorded an empty one. */
+  result_json: string | null;
+  /** null when not reported (never defaulted to 0). */
+  duration_ms: number | null;
+  success: boolean;
+  error: string;
+}
+
+export interface HistoryCost {
+  /** null when the cost object carried no total: unknown, not 0. */
+  total_cost_usd: number | null;
+  llm_cost?: { total_tokens: number | null; input_tokens: number | null; output_tokens: number | null } | null;
 }
 
 export interface ExperimentArm {
@@ -291,7 +341,8 @@ export interface SessionDetail {
   created_at: number;
   updated_at: number;
   state: string;
-  total_cost_usd: number;
+  /** null when Loom reported no total. */
+  total_cost_usd: number | null;
   conversation_count: number;
   metadata: Record<string, string>;
   agent_id: string;
@@ -869,6 +920,38 @@ async function invokeCmd<T>(
   return invoke<T>(command, args);
 }
 
+export interface LocalTraceProjectLink {
+  source: string;
+  project: string;
+}
+
+export interface LocalProject {
+  id: string;
+  name: string;
+  description: string;
+  trace_projects: LocalTraceProjectLink[];
+}
+
+export interface LocalProjects {
+  version: number;
+  active_project_id: string | null;
+  projects: LocalProject[];
+}
+
+export const listLocalProjects = () => invokeCmd<LocalProjects>("list_local_projects");
+export const createLocalProject = (name: string, description: string) =>
+  invokeCmd<LocalProjects>("create_local_project", { name, description });
+export const selectLocalProject = (id: string) =>
+  invokeCmd<LocalProjects>("select_local_project", { id });
+export const linkTraceProject = (id: string, source: string, project: string) =>
+  invokeCmd<LocalProjects>("link_trace_project", { id, source, project });
+
+export async function feedReadPage(project: string, cursor: string | null, limit: number): Promise<FeedPage> {
+  // Native Feed, read-only: GET /v1/feed/{project}. The credential lives
+  // only in the Rust backend (feed_reader.rs); it never reaches this file.
+  return invokeCmd<FeedPage>("feed_read_page", { project, cursor, limit });
+}
+
 export async function getLoomStatus(): Promise<LoomStatus> {
   if (!IN_TAURI) {
     try {
@@ -903,6 +986,15 @@ export async function getLoomStatus(): Promise<LoomStatus> {
   }
   return invoke<LoomStatus>("get_loom_status");
 }
+
+/** The supervised local backend (Tauri only; null in the browser preview). */
+export async function getLoomBackendStatus(): Promise<LoomBackendStatus | null> {
+  if (!IN_TAURI) return null;
+  return invoke<LoomBackendStatus>("loom_backend_status");
+}
+
+/** Ask the supervisor to retry starting the local backend. */
+export const restartLoomBackend = () => invokeCmd<LoomBackendStatus>("loom_backend_restart");
 
 async function loomRequest(path: string, body?: object, timeoutMs?: number): Promise<any> {
   const response = await fetch(`/api/loom${path}`, {
@@ -1220,10 +1312,20 @@ export interface TraceSpan {
   parent_id: string;
   name: string;
   start_time_us: number;
-  end_time_us: number;
-  duration_us: number;
+  /** null when not recorded (distinct from an explicit 0). */
+  end_time_us: number | null;
+  duration_us: number | null;
   status: string;
   attributes: Record<string, string>;
+  /** Span events in recorded order (OTel span events / loom.v1.SpanEvent). */
+  events?: TraceSpanEvent[];
+}
+
+export interface TraceSpanEvent {
+  name: string;
+  /** Unix microseconds; null when not recorded. */
+  timestamp_us: number | null;
+  attributes: Record<string, unknown>;
 }
 
 export interface Trace {
@@ -1231,7 +1333,13 @@ export interface Trace {
   session_id: string;
   root_span?: TraceSpan | null;
   spans: TraceSpan[];
-  total_duration_ms: number;
+  /** null when not reported. */
+  total_duration_ms: number | null;
+  total_cost?: HistoryCost | null;
+  /** Where the Desktop read this copy: the connected Loom, the trace
+   *  database (and which source), or the JSONL archive. Absent when the
+   *  backend that served it predates the field. */
+  read_from?: string;
 }
 
 // ---- Artifact detail and statistics (real Loom server) ----
@@ -1249,8 +1357,100 @@ export async function getArtifactStats(): Promise<ArtifactStats> {
 // frontend wrapper, so no view could call them. They fail honestly
 // outside the Tauri app, like every other invokeCmd wrapper.
 
-export async function getTrace(traceId: string): Promise<Trace> {
-  return invokeCmd<Trace>("get_trace", { traceId });
+export async function getTrace(traceId: string, source?: string): Promise<Trace> {
+  return invokeCmd<Trace>("get_trace", source ? { traceId, source } : { traceId });
+}
+
+/// Recorded parent-session links from the connected Loom
+/// (POST /v1/sessions:lookupLineage, batched ≤200 in src-tauri/src/loom_http.rs).
+export type SessionLineageStatus = "parent_recorded" | "no_parent_recorded" | "unavailable" | "unrecognized";
+export interface SessionLineageRecord { session_id: string; status: SessionLineageStatus; parent_session_id?: string }
+export interface SessionLineageLookup {
+  /** False when the connected Loom predates the lineage endpoint. */
+  supported: boolean;
+  records: SessionLineageRecord[];
+  rejected: string[];
+  failed: string[];
+  error: string | null;
+}
+export async function lookupSessionLineage(sessionIds: string[]): Promise<SessionLineageLookup> {
+  return invokeCmd<SessionLineageLookup>("session_lineage_lookup", { sessionIds });
+}
+
+/// Read-only page of the locally imported traces (src-tauri/src/trace_index.rs).
+export interface ImportedTrace {
+  trace_id: string;
+  root_name: string;
+  start_us: number;
+  duration_us: number;
+  span_count: number;
+  project: string;
+  agent: string;
+  session: string;
+  has_error: boolean;
+  referenced: boolean;
+  /** live, archive:<sha256> or phoenix:<sha256> (backend trace store). */
+  source?: string;
+}
+
+export interface TraceFacet { value: string; count: number }
+
+export interface ImportedTracePage {
+  source_path: string;
+  references_dir: string | null;
+  referenced_count: number;
+  total_traces: number;
+  total_spans: number;
+  skipped_lines: number;
+  matched: number;
+  offset: number;
+  limit: number;
+  items: ImportedTrace[];
+  projects: TraceFacet[];
+  agents: TraceFacet[];
+  sessions: TraceFacet[];
+  indexed_ms: number;
+}
+
+export interface ImportedTraceQuery {
+  search?: string;
+  /** Exact ID before paging; 32-hex trace IDs match case-insensitively. */
+  traceId?: string;
+  project?: string;
+  agent?: string;
+  session?: string;
+  referencedOnly?: boolean;
+  offset?: number;
+  limit?: number;
+}
+
+export async function listImportedTraces(query: ImportedTraceQuery): Promise<ImportedTracePage> {
+  return invokeCmd<ImportedTracePage>("list_imported_traces", { query });
+}
+
+/** Imported traces counted per recorded (project, agent, session); "" = not recorded. */
+export interface ImportedTraceGroup {
+  project: string;
+  agent: string;
+  session: string;
+  count: number;
+  referenced: number;
+  latest_start_us: number;
+}
+export interface ImportedTraceOverview {
+  source_path: string;
+  total_traces: number;
+  total_spans: number;
+  referenced_count: number;
+  indexed_ms: number;
+  group_total: number;
+  groups: ImportedTraceGroup[];
+}
+export async function importedTraceOverview(): Promise<ImportedTraceOverview> {
+  return invokeCmd<ImportedTraceOverview>("imported_trace_overview");
+}
+export async function importedTraceProject(scope: { project?: string; agent?: string; session?: string }, offset = 0): Promise<ImportedTraceOverview> {
+  return invokeCmd<ImportedTraceOverview>("imported_trace_project", { project: scope.project ?? null, agent: scope.agent ?? null, session: scope.session ?? null, offset, limit: 100 });
 }
 
 export async function switchModel(
@@ -1315,6 +1515,21 @@ export const restoreKnowledge = (id: string, original: string, revision: string)
 export const exportKnowledgeCanvas = () => vaultInvoke<string>("knowledge_export_canvas");
 export const syncKnowledge = () => vaultInvoke<number>("knowledge_sync_from_loom");
 export const knowledgeSignature = () => vaultInvoke<VaultSignature>("knowledge_signature");
+export interface WorkspaceConnectReport {
+  already_imported: boolean;
+  counts: Record<string, number> | null;
+  /** Knowledge vault import counts, or why it stopped. */
+  notes: Record<string, number> | null;
+  notes_error: string | null;
+  /** Durable localStorage values held by the backend. */
+  local_storage: Record<string, string>;
+}
+/** Import Desktop's legacy data once and load every store from loom.db. */
+export const connectWorkspace = (localStorage: Record<string, string>) =>
+  invokeCmd<WorkspaceConnectReport>("workspace_connect", { localStorage });
+/** Mirror one durable localStorage write (null removes the key). */
+export const setWorkspaceLocalStorage = (key: string, value: string | null) =>
+  invokeCmd<void>("workspace_local_storage_set", { key, value });
 export const saveCanvasLayout = (positions: { id: string; x: number; y: number }[]) =>
   vaultInvoke<void>("knowledge_canvas_layout_save", { positions });
 export const loadCanvasLayout = () =>
@@ -1583,3 +1798,8 @@ export const requestToolPermissionCmd = (
 export const getTlsStatus = () => invokeCmd<unknown>("tls_status");
 export const renewCertificate = () => invokeCmd<unknown>("tls_renew");
 export const runMigration = () => invokeCmd<unknown>("run_migration");
+
+// ---- Durable trajectories (read-only loopback gateway; token stays in Rust) ----
+
+export const trajectoryRead = (project: string, trace: string | null, root: string | null, cursor: string | null, limit = 50) =>
+  invokeCmd<unknown>("trajectory_read", { project, trace, root, cursor, limit });
