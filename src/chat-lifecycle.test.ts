@@ -153,6 +153,9 @@ async function shell(stubs: ChatStubs = defaultStubs()) {
       let spatialPane={tab:"conversation",open:true}, otherPane={tab:"context",open:true};
       const ALL_VIEWS=["spatial","code","work","experiment","agents","knowledge","artifacts"];
       const knowledge={refresh:async()=>{}};
+      // The extracted source includes Graph trace-refresh callbacks.
+      const knowledgeGraph={tracesChanged:()=>{}};
+      const closeGraphCompanion=()=>{};
       const isRightDrawer=()=>false, resetRightColWidth=()=>{}, closeLeftDrawer=()=>{}, closeMenus=()=>{}, updateScrim=()=>{};
       ${source.slice(source.indexOf("function applyRightPane()"),source.indexOf("/** Open the right pane"))}
       ${source.slice(source.indexOf("function openRight("),source.indexOf("function selectRightTab("))}

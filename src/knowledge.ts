@@ -40,7 +40,7 @@ function select(label: string, values: string[], value: string, all?: string) {
 }
 const time = (value: number) => new Date(value * 1000).toLocaleString();
 
-export function installKnowledge(navigate: () => void, pendingChanged: (count: number, failed: boolean) => void, onWatcherRefresh?: () => void, openEvidence?: (container: HTMLElement) => void, classify?: (skillName: string) => Promise<unknown>, mountGraph?: (parent: HTMLElement, notes: KnowledgeNote[], edges: KnowledgeEdge[]) => void) {
+export function installKnowledge(navigate: () => void, pendingChanged: (count: number, failed: boolean) => void, onWatcherRefresh?: () => void, openEvidence?: (container: HTMLElement) => void, classify?: (skillName: string) => Promise<unknown>, mountGraph?: (parent: HTMLElement, notes: KnowledgeNote[], edges: KnowledgeEdge[]) => void, onTabChange?: (tab: string) => void) {
   const host = document.querySelector<HTMLElement>("#view-knowledge")!;
   const content = host.querySelector<HTMLElement>("#knowledge-content")!;
   const notice = host.querySelector<HTMLElement>("#knowledge-notice")!;
@@ -124,7 +124,7 @@ export function installKnowledge(navigate: () => void, pendingChanged: (count: n
     }).catch(() => { /* watcher failures are silent; the refresh button still works */ });
   }, 3000);
   function empty(text: string) { content.append(el("p", text, "knowledge-empty")); }
-  function openTab(next: Tab) { navigate(); tab = next; render(); }
+  function openTab(next: Tab) { navigate(); tab = next; onTabChange?.(next); render(); }
   for (const [id, label] of [["graph", "Graph"], ["canvas", "Canvas"], ["notes", "Notes"], ["patterns", "Patterns"], ["skills", "Skills"], ["evidence", "Evidence"], ["review", "Memory garden"], ["activity", "Activity"]] as const) {
     const b = button(label, () => openTab(id), "knowledge-tab"); b.dataset.tab = id; tabs.append(b);
   }

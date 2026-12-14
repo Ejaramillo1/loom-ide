@@ -112,7 +112,7 @@ try {
   await waitFor(`document.querySelector('.scene').dataset.mode==='spatial'`);
   assert.ok(await evaluate(`window.originalChat===document.getElementById('chat-panel') && document.getElementById('chat-text').value==='Unsent smoke-test draft'`),'draft or chat identity lost');
   // Restored orbital shortcuts route correctly; the persistent sphere returns home.
-  for(const mode of ['work','experiment','agents','knowledge','code']){
+  for(const mode of ['work','experiment','agents','feed','knowledge','code']){
    await navigateMode(mode);
    assert.equal(await evaluate(`document.querySelector('.scene').dataset.mode`),mode);
    if(mode==='work') {
