@@ -146,7 +146,8 @@ describe("trace browser helpers", () => {
   });
 
   it("classifies index errors honestly", () => {
-    expect(describeIndexError("TRACE_INDEX_MISSING: No imported traces at X").state).toBe("missing");
+    expect(describeIndexError("Loom is unavailable at 127.0.0.1:5006.").state).toBe("missing");
+    expect(describeIndexError("Loom is unavailable at 127.0.0.1:5006.").text).toContain("loom.db");
     expect(describeIndexError('"list_imported_traces" needs the Tauri app').state).toBe("desktop");
     expect(describeIndexError("boom").state).toBe("error");
   });
