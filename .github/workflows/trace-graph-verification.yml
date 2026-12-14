@@ -14,3 +14,72 @@ jobs:
       - run: npm ci
       - run: npm run build
       - run: npm test
+      - name: Capture graph renderer (synthetic trace fixture)
+        shell: bash
+        run: |
+          cat > trace-graph-preview.html <<'HTML'
+          <!doctype html>
+          <html lang="en"><head><meta charset="utf-8"><title>Trace Graph Preview</title>
+          <style>
+          body {background:#1d1b1a;color:#f0e9e2;margin:0;padding:25px;font:14px system-ui,sans-serif}
+          .preview {border:1px solid #554c44;border-radius:20px;padding:24px;background:#24211f;max-width:1280px;margin:0 auto}
+          .mock-head {font-weight:600;font-size:17px;margin-bottom:10px}
+          .mock-meta {font-size:12px;color:#b3a8a0;margin-bottom:25px}
+          .trace-explorer {display:grid;grid-template-columns:minmax(0,1fr) 300px;gap:14px}
+          #graph {min-width:0}
+          .trace-inspector {border-left:1px solid #554c44;padding-left:15px}
+          .trace-inspector h3 {font-size:14px}
+          pre {white-space:pre-wrap;font-size:12px;line-height:1.6;color:#ddd3c9}
+          .exec-stage {height:490px !important}
+          </style></head>
+          <body><div class="preview"><div class="mock-head">Trace</div>
+          <div class="mock-meta">Synthetic fixture · 19 recorded spans · Connected-node graph</div>
+          <div class="trace-explorer"><div id="graph" class="exec-host"></div>
+          <section class="trace-inspector"><h3>Selected span</h3><pre id="details"></pre></section></div></div>
+          <script type="module">
+          import "/src/style.css";
+          import { projectSpans, initialSpanCollapse } from "/src/execution-graph.ts";
+          import { createExecutionGraph } from "/src/execution-graph-view.ts";
+          const names = [
+            ["root","","server.StreamWeave"],["s1","root","session_store.save"],
+            ["agent","root","agent.chat_with_progress"],["s2","agent","session_store.load"],
+            ["memory","agent","graph_memory.recall"],["llm1","agent","llm.completion"],
+            ["llm2","agent","llm.completion"],["tool","agent","agent.tool_execution"],
+            ["sql1","memory","sqlite_graph.search"],["sql2","memory","sqlite_graph.read"],
+            ["sql3","memory","sqlite_graph.fetch"],["m1","llm1","model.input"],
+            ["m2","llm1","model.output"],["v1","llm2","model.validation"],
+            ["v2","llm2","model.response"],["a1","tool","agent.tool_result"],
+            ["out","root","response.write"],["cache","root","session_store.cache"],
+            ["orphan","missing-parent","unlinked.record"]
+          ];
+          const spans = names.map((x,i)=>({
+            id:x[0],parent_id:x[1],name:x[2],start_time_us:1000000+i*18000,
+            end_time_us:1005000+i*18000,duration_us:5000,status:"ok",attributes:{}
+          }));
+          const trace={id:"synthetic-preview",session_id:"sample",spans,total_duration_ms:95};
+          let collapsed=initialSpanCollapse(trace),selected="agent";
+          collapsed.delete("agent"); collapsed.delete("memory");
+          const graph=createExecutionGraph(document.getElementById("graph"),{
+            onSelect(id){selected=id;collapsed.delete(id);draw()},
+            onToggle(id){collapsed.has(id)?collapsed.delete(id):collapsed.add(id);draw()},
+            onToggleAll(c){collapsed=c?new Set(projectSpans(trace).nodes.filter(n=>n.descendants>0).map(n=>n.id)):new Set();draw()}
+          });
+          function draw(){
+            graph.update(projectSpans(trace,collapsed),selected,{refit:true});
+            const span=spans.find(s=>s.id===selected);
+            document.getElementById("details").textContent=span?JSON.stringify(span,null,2):"Select a node.";
+          }
+          draw();
+          </script></body></html>
+          HTML
+          npm run dev -- --host 127.0.0.1 --port 5173 > /tmp/vite-trace.log 2>&1 &
+          for i in $(seq 1 25); do curl -fsS http://127.0.0.1:5173/trace-graph-preview.html >/dev/null && break; sleep 1; done
+          CHROME=$(command -v google-chrome || command -v chromium || command -v chromium-browser || true)
+          if [ -z "$CHROME" ]; then echo "No Chrome binary, screenshot blocked"; exit 1; fi
+          "$CHROME" --headless --no-sandbox --disable-dev-shm-usage --disable-gpu --hide-scrollbars --window-size=1400,900 --virtual-time-budget=4000 --screenshot=trace-graph-visual.png http://127.0.0.1:5173/trace-graph-preview.html
+          test -s trace-graph-visual.png
+      - uses: actions/upload-artifact@v4
+        if: success()
+        with:
+          name: trace-connected-graph-preview
+          path: trace-graph-visual.png
