@@ -56,7 +56,9 @@ try {
   await command('Page.navigate', { url: base });
   await wait(`!!document.querySelector('.orbital-nav [data-workspace-mode="knowledge"]')`, 'app boot');
   if (await evaluate(`!!document.getElementById('view-executions')`)) throw Error('Legacy Executions page still exists');
-  await click(`document.querySelector('.orbital-nav [data-workspace-mode="knowledge"]')`);
+  await click(`document.querySelector('.orbital-nav [data-workspace-mode="knowledge"]:not([data-workspace-section])')`);
+  await wait(`!!document.querySelector('#knowledge-tabs [data-tab="graph"]')`, 'Knowledge Graph tab');
+  await click(`document.querySelector('#knowledge-tabs [data-tab="graph"]')`);
   await wait(`!!document.querySelector('.kg-explore-menu > summary')`, 'Graph Explore toolbar');
   await click(`document.querySelector('.kg-explore-menu > summary')`);
   await click(`[...document.querySelectorAll('.kg-explore-options button')].find(b => b.textContent === 'Find traces')`);
