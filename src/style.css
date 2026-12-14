@@ -5054,3 +5054,43 @@ details.kg-sem-section > summary { cursor: pointer; font-size: 11px; text-transf
   .kg-flow-legend { max-width: calc(100% - 20px - var(--kg-dock-r, 0px)); }
   .kg-stage { height: clamp(300px, 60vh, 620px); }
 }
+
+
+/* Graph is the only execution-evidence destination. Its search drawer is
+   temporary; retained trajectory events replace the primary graph stage. */
+.view-knowledge { position: relative; }
+#graph-browser[hidden], #graph-history[hidden], #knowledge-content[hidden] { display: none !important; }
+.graph-companion { min-width: 0; background: var(--reading); color: var(--ink); }
+.graph-companion-heading { display: flex; align-items: start; justify-content: space-between; gap: 16px;
+  padding: 14px 20px 10px; border-bottom: 1px solid var(--line-subtle); }
+.graph-companion-heading h3 { font-size: 15px; font-weight: 600; margin: 0 0 4px; }
+.graph-companion-heading p { font-size: 12px; color: var(--muted); margin: 0; }
+.graph-companion-heading .btn { flex-shrink: 0; }
+#graph-browser { position: absolute; z-index: 30; top: 100px; right: 14px;
+  width: min(1050px, calc(100% - 28px)); max-height: min(70vh, 740px);
+  overflow: auto; overscroll-behavior: contain; border: 1px solid var(--line);
+  border-radius: var(--radius-panel); box-shadow: var(--shadow-panel); }
+.graph-trace-form { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 10px 20px; }
+.graph-trace-form label { font-size: 12px; color: var(--muted); }
+.graph-trace-form input { flex: 1 1 220px; min-width: 0; }
+#graph-history { flex: 1 1 auto; min-height: 0; overflow: auto; }
+#graph-history .trajectory-gateway { border: 0; padding: 8px 20px 20px; margin: 0; }
+#graph-history .trajectory-gateway > summary { cursor: pointer; font-size: 12px; color: var(--muted); }
+#graph-history .trajectory-layout { min-height: 420px; }
+.kg-explore-menu { position: relative; flex: 0 0 auto; }
+.kg-explore-menu > summary { cursor: pointer; list-style: none; user-select: none; }
+.kg-explore-menu > summary::-webkit-details-marker { display: none; }
+.kg-explore-options { position: absolute; right: 0; top: calc(100% + 7px); z-index: 35;
+  min-width: 180px; display: grid; gap: 2px; padding: 6px;
+  border: 1px solid var(--line); border-radius: var(--radius-control);
+  background: var(--reading); box-shadow: var(--shadow-panel); }
+.kg-explore-menu:not([open]) .kg-explore-options { display: none; }
+.kg-explore-options button { text-align: left; font-size: 12px; border-radius: var(--radius-control);
+  background: none; color: var(--ink); border: none; padding: 8px 10px; cursor: pointer; }
+.kg-explore-options button:hover, .kg-explore-options button:focus-visible { background: var(--warm); }
+@media (max-width: 700px) {
+  #graph-browser { top: 110px; left: 7px; right: 7px; width: calc(100% - 14px); max-height: 72vh; }
+  .graph-companion-heading { padding: 10px 12px; }
+  .graph-trace-form { padding: 10px 12px; }
+  #graph-history .trajectory-gateway { padding: 8px 12px; }
+}
