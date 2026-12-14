@@ -11,7 +11,7 @@ const navigateMode = async mode => {
   if(mode !== 'spatial') await evaluate(`if(innerWidth<1100 && document.querySelector('.scene').dataset.mode==='spatial' && document.getElementById('chat-toggle').getAttribute('aria-expanded')==='true') document.getElementById('chat-toggle').click()`);
   if(mode === 'spatial') await evaluate(`document.getElementById('overview-sphere').click()`);
   else if(await evaluate(`document.querySelector('.scene').dataset.mode === 'spatial'`)) await evaluate(`document.querySelector('.orbital-nav [data-workspace-mode="${mode}"]:not([data-workspace-section])').click()`);
-  else await evaluate(`document.querySelector('.application-controls').open=true; document.querySelectorAll('.app-menu-trigger')[2].click(); [...document.querySelectorAll('.app-menu-panel button')].find(button => button.textContent === '${mode === 'code' ? 'Code' : mode === 'work' ? 'Work' : mode === 'experiment' ? 'Experiment' : mode === 'agents' ? 'Agents' : 'Knowledge'}').click()`);
+  else await evaluate(`document.querySelectorAll('.app-menu-trigger')[2].click(); [...document.querySelectorAll('.app-menu-panel button')].find(button => button.textContent === '${mode === 'code' ? 'Code' : mode === 'work' ? 'Work' : mode === 'experiment' ? 'Experiment' : mode === 'agents' ? 'Agents' : 'Knowledge'}').click()`);
 };
 try {
  await command('Runtime.enable');
@@ -28,7 +28,7 @@ try {
   assert.equal(initiallyOpen,width>=1100,'unexpected default conversation visibility');
   if(!initiallyOpen) await evaluate(`document.getElementById('chat-toggle').click()`);
   await waitFor(`document.getElementById('chat-panel').checkVisibility()`);
-  if(name==='reference-light')await evaluate(`document.querySelector('.application-controls').open=true;document.querySelectorAll('.app-menu-trigger')[2].click(); [...document.querySelectorAll('.app-menu-panel button')].find(b=>b.textContent==='White')?.click();document.querySelector('.application-controls').open=false`);
+  if(name==='reference-light')await evaluate(`document.querySelectorAll('.app-menu-trigger')[2].click(); [...document.querySelectorAll('.app-menu-panel button')].find(b=>b.textContent==='White')?.click()`);
   await new Promise(r=>setTimeout(r,1200));
   assert.equal(await evaluate(`document.documentElement.dataset.background`),'moss','saved atmosphere changed on startup');
   assert.ok(await evaluate(`getComputedStyle(document.querySelector('.scene')).backgroundImage.includes('sombrero-galaxy.jpg')`),'saved Moss atmosphere still covers the photograph');
@@ -90,6 +90,13 @@ try {
   if(width<700){await evaluate(`document.getElementById('chat-text').scrollIntoView({block:'center'})`); assert.ok(await evaluate(`(()=>{const r=document.getElementById('chat-form').getBoundingClientRect();return r.top>=0&&r.bottom<innerHeight})()`),'mobile composer unreachable');await command('Page.captureScreenshot',{format:'png',captureBeyondViewport:false}).then(r=>writeFile(`${output}/mobile-chat.png`,Buffer.from(r.data,'base64')));}
   if(width<1100)await evaluate(`document.getElementById('chat-toggle').click()`);
   // Both pointer picking and keyboard activation of the actual pearl return Overview.
+  // Picking needs the bench scene, sized to the frame's current layout: the chat toggle above resizes the frame,
+  // and the engine applies the new size from a ResizeObserver a frame later. A click mapped against the stale
+  // render size lands off the pearl, so wait for load (#bench-loading hidden) and for the backing store to match
+  // the canvas's CSS box (same scale on both axes) before dispatching.
+  await waitFor(`document.getElementById('spatial-frame').contentDocument?.getElementById('bench-loading')?.hidden===true`);
+  await evaluate(`new Promise(r=>{const w=document.getElementById('spatial-frame').contentWindow;w.requestAnimationFrame(()=>w.requestAnimationFrame(r))})`);
+  await waitFor(`(()=>{const c=document.getElementById('spatial-frame').contentDocument?.querySelector('canvas');return !!c&&c.clientWidth>0&&c.clientHeight>0&&Math.abs(c.width/c.clientWidth-c.height/c.clientHeight)<0.02})()`);
   await evaluate(`window.smokeSphereSelects=0;window.addEventListener('message',e=>{if(e.data?.type==='loom-spatial-select'&&e.data.object==='Overview')window.smokeSphereSelects++});
     const d=document.getElementById('spatial-frame').contentDocument,c=d.querySelector('canvas'),r=c.getBoundingClientRect();
     c.dispatchEvent(new MouseEvent('click',{clientX:r.width/2,clientY:r.height/2,bubbles:true}));
@@ -109,11 +116,9 @@ try {
    await navigateMode(mode);
    assert.equal(await evaluate(`document.querySelector('.scene').dataset.mode`),mode);
    if(mode==='work') {
-    if(width<1100) await evaluate(`document.querySelector('.application-controls').open=true;document.querySelectorAll('.app-menu-trigger')[2].click();[...document.querySelectorAll('.app-menu-panel button')].find(b=>b.textContent==='Work panel').click()`);
+    if(width<1100) await evaluate(`document.querySelectorAll('.app-menu-trigger')[2].click();[...document.querySelectorAll('.app-menu-panel button')].find(b=>b.textContent==='Work panel').click()`);
     assert.ok(await evaluate(`document.querySelector('.work-panel').checkVisibility()`),'Work catalogue unavailable in Work');
-    await evaluate(`document.querySelector('.intent-disclosure').open=true`);
-    assert.ok(await evaluate(`document.querySelector('#intent-header').checkVisibility()`),'Intent/autonomy unavailable in Work');
-    await evaluate(`document.querySelector('.intent-disclosure').open=false`);
+    assert.ok(await evaluate(`document.querySelector('#work-detail #intent-header')?.checkVisibility()`),'Intent/autonomy unavailable in Work');
    }
    await navigateMode('spatial');
   }
@@ -145,7 +150,7 @@ try {
  await command('Emulation.setDeviceMetricsOverride',{width:1366,height:768,deviceScaleFactor:1,mobile:false});
  await command('Page.navigate',{url:base});
  await waitFor(`document.querySelectorAll('.app-menu-trigger').length>=3`);
- await evaluate(`document.querySelector('.application-controls').open=true;document.querySelectorAll('.app-menu-trigger')[2].click();[...document.querySelectorAll('.app-menu-panel button')].find(b=>b.textContent==='Background: Sombrero Galaxy').click();document.querySelector('.application-controls').open=false`);
+ await evaluate(`document.querySelectorAll('.app-menu-trigger')[2].click();[...document.querySelectorAll('.app-menu-panel button')].find(b=>b.textContent==='Overview background: Sombrero Galaxy').click()`);
  assert.equal(await evaluate(`document.documentElement.dataset.background`),'sombrero');
  const galaxy = await evaluate(`(async()=>{const response=await fetch('/backgrounds/sombrero-galaxy.jpg');if(!response.ok)throw new Error('Galaxy asset unavailable');const blob=await response.blob(),image=await createImageBitmap(blob);const result={width:image.width,height:image.height,bytes:blob.size};image.close();return result;})()`);
  assert.equal(galaxy.width,3000);
@@ -154,7 +159,7 @@ try {
  await command('Page.navigate',{url:base});
  await waitFor(`document.documentElement.dataset.background==='sombrero' && document.getElementById('spatial-frame').contentDocument?.querySelector('#bench-loading')?.hidden`);
  for(const theme of ['dark','white']) {
-  if(theme==='white') await evaluate(`document.querySelector('.application-controls').open=true;document.querySelectorAll('.app-menu-trigger')[2].click();[...document.querySelectorAll('.app-menu-panel button')].find(b=>b.textContent==='White').click();document.querySelector('.application-controls').open=false`);
+  if(theme==='white') await evaluate(`document.querySelectorAll('.app-menu-trigger')[2].click();[...document.querySelectorAll('.app-menu-panel button')].find(b=>b.textContent==='White').click()`);
   assert.ok(await evaluate(`getComputedStyle(document.querySelector('.scene')).backgroundImage.includes('sombrero-galaxy.jpg')`),'scene still covers the galaxy');
   assert.ok(await evaluate(`['chat-panel','attention-panel','spatial-state-caption'].every(id=>getComputedStyle(document.getElementById(id)).backgroundColor.startsWith('rgb('))`),'galaxy reading surfaces are translucent');
   await command('Page.captureScreenshot',{format:'png',captureBeyondViewport:false}).then(r=>writeFile(`${output}/sombrero-${theme}.png`,Buffer.from(r.data,'base64')));
